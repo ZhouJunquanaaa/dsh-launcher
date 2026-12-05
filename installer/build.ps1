@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     编译无控制台入口 dsh-luncher.exe 和安装包（Inno Setup 6），可选再打一个免安装 zip。
@@ -55,6 +55,24 @@ if ($LASTEXITCODE -ne 0) { throw "编译失败，退出码 $LASTEXITCODE" }
 $setup = Get-ChildItem (Join-Path $PSScriptRoot 'Output') -Filter '*.exe' |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
 Write-Host ("安装包：{0} ({1:N2} MB)" -f $setup.FullName, ($setup.Length / 1MB)) -ForegroundColor Green
+
+# 3. 生成轻量热更新包（APP 内热更新优先下载此包，仅替换脚本/界面/主题后重启，无需重装）
+$hotStage = Join-Path $env:TEMP ('dsh-luncher-update-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $hotStage -Force | Out-Null
+try {
+    foreach ($name in @('dsh-luncher.ps1', 'ui.xaml', 'dsh-luncher.cmd', 'dsh-luncher.exe', 'launcher.ico', 'README.md', 'LICENSE', 'version.txt')) {
+        $src = Join-Path $root $name
+        if (Test-Path $src) { Copy-Item $src $hotStage }
+    }
+    Copy-Item (Join-Path $root 'themes') $hotStage -Recurse
+
+    $hotZip = Join-Path (Join-Path $PSScriptRoot 'Output') ('dsh-luncher-update-' + $appVersion + '.zip')
+    Remove-Item $hotZip -Force -ErrorAction SilentlyContinue
+    Compress-Archive -Path (Join-Path $hotStage '*') -DestinationPath $hotZip
+    Write-Host ("热更新包：{0} ({1:N0} KB)" -f $hotZip, ((Get-Item $hotZip).Length / 1KB)) -ForegroundColor Green
+} finally {
+    Remove-Item $hotStage -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 if ($Portable) {
     $stage = Join-Path $env:TEMP ('dsh-luncher-portable-' + [guid]::NewGuid().ToString('N'))

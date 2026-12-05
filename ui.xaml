@@ -176,15 +176,19 @@
           <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
         <StackPanel Grid.Column="0">
-          <TextBlock Text="dsh-luncher" FontSize="22" FontWeight="SemiBold"/>
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <TextBlock Text="dsh-luncher" FontSize="22" FontWeight="SemiBold"/>
+            <TextBlock x:Name="txtAppVersion" Text="v0.0.0" Style="{StaticResource MutedText}"
+                       VerticalAlignment="Bottom" Margin="10,0,0,3"/>
+          </StackPanel>
           <TextBlock x:Name="txtSubtitle" Text="多版本 · 独立配置 · 网页打开"
                      Style="{StaticResource MutedText}" Margin="0,5,0,0"/>
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-          <Button x:Name="btnAppUpdate" Content="v0.0.0" Style="{StaticResource GhostButton}" Margin="0,0,12,0"/>
-          <TextBlock x:Name="lblLatest" Text="最新版本：未检查"
-                     Style="{StaticResource MutedText}" VerticalAlignment="Center" Margin="0,0,14,0"/>
-          <Button x:Name="btnCheckUpdate" Content="检查更新" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0"/>
+          <TextBlock x:Name="lblLatest" Text="dsh 最新：未检查"
+                     Style="{StaticResource MutedText}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+          <Button x:Name="btnCheckUpdate" Content="检查 dsh 更新" Margin="0,0,8,0"/>
+          <Button x:Name="btnAppUpdate" Content="检查 APP 更新" Margin="0,0,8,0"/>
           <Button x:Name="btnTheme" Content="深色" Style="{StaticResource GhostButton}" Margin="0"/>
         </StackPanel>
       </Grid>
@@ -218,8 +222,9 @@
 
           <ListView Grid.Row="1" x:Name="lstInstances" SelectionMode="Single">
             <ListView.ContextMenu>
-              <ContextMenu>
+              <ContextMenu x:Name="ctxInstances">
                 <MenuItem x:Name="menuEditPort" Header="修改端口…"/>
+                <MenuItem x:Name="menuNodeVersion" Header="Node 版本"/>
                 <MenuItem Header="配置来源">
                   <MenuItem x:Name="menuModeOwn" Header="独立配置"/>
                   <MenuItem x:Name="menuModeWorkspaces" Header="共享工作区（配置各自独立）"/>
@@ -230,11 +235,12 @@
             </ListView.ContextMenu>
             <ListView.View>
               <GridView>
-                <GridViewColumn Header="名称" Width="130" DisplayMemberBinding="{Binding Name}"/>
+                <GridViewColumn Header="名称" Width="120" DisplayMemberBinding="{Binding Name}"/>
                 <GridViewColumn Header="dsh 版本" Width="140" DisplayMemberBinding="{Binding Version}"/>
-                <GridViewColumn Header="端口" Width="66" DisplayMemberBinding="{Binding Port}"/>
-                <GridViewColumn Header="状态" Width="96" DisplayMemberBinding="{Binding Status}"/>
-                <GridViewColumn Header="DSH_HOME" Width="340" DisplayMemberBinding="{Binding Home}"/>
+                <GridViewColumn Header="Node" Width="112" DisplayMemberBinding="{Binding Node}"/>
+                <GridViewColumn Header="端口" Width="60" DisplayMemberBinding="{Binding Port}"/>
+                <GridViewColumn Header="状态" Width="76" DisplayMemberBinding="{Binding Status}"/>
+                <GridViewColumn Header="DSH_HOME" Width="255" DisplayMemberBinding="{Binding Home}"/>
               </GridView>
             </ListView.View>
           </ListView>
@@ -246,56 +252,77 @@
       </Border>
 
       <Border Grid.Column="2" Style="{StaticResource CardStyle}" Padding="16">
-        <Grid>
-          <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
-          </Grid.RowDefinitions>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
 
-          <TextBlock Grid.Row="0" Text="已安装版本" Style="{StaticResource SectionTitle}"/>
-          <ListView Grid.Row="1" x:Name="lstVersions" Height="120" SelectionMode="Single">
-            <ListView.View>
-              <GridView>
-                <GridViewColumn Header="版本" Width="170" DisplayMemberBinding="{Binding Display}"/>
-                <GridViewColumn Header="来源" Width="110" DisplayMemberBinding="{Binding Source}"/>
-              </GridView>
-            </ListView.View>
-          </ListView>
+            <TextBlock Grid.Row="0" Text="已安装版本" Style="{StaticResource SectionTitle}" Margin="2,0,0,6"/>
+            <ListView Grid.Row="1" x:Name="lstVersions" Height="96" SelectionMode="Single">
+              <ListView.View>
+                <GridView>
+                  <GridViewColumn Header="版本" Width="170" DisplayMemberBinding="{Binding Display}"/>
+                  <GridViewColumn Header="来源" Width="110" DisplayMemberBinding="{Binding Source}"/>
+                </GridView>
+              </ListView.View>
+            </ListView>
 
-          <StackPanel Grid.Row="2" Margin="0,12,0,0">
-            <TextBlock Text="下载源" Style="{StaticResource SectionTitle}"/>
-            <Grid>
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-              </Grid.ColumnDefinitions>
-              <ComboBox Grid.Column="0" x:Name="cmbRegistry" Height="32" IsEditable="True" Margin="0"/>
-              <Button Grid.Column="1" x:Name="btnTestRegistry" Content="测速"
-                      Style="{StaticResource GhostButton}" Margin="8,0,0,0"/>
-            </Grid>
-            <TextBlock x:Name="txtRegistryHint" Style="{StaticResource MutedText}"
-                       TextWrapping="Wrap" Margin="0,6,0,0"/>
-          </StackPanel>
+            <StackPanel Grid.Row="2" Margin="0,10,0,0">
+              <TextBlock Text="Node 版本" Style="{StaticResource SectionTitle}" Margin="2,0,0,6"/>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <ComboBox Grid.Column="0" x:Name="cmbNode" Height="32" Margin="0"/>
+                <Button Grid.Column="1" x:Name="btnScanNode" Content="扫描"
+                        Style="{StaticResource GhostButton}" Margin="6,0,0,0" Padding="8,6"/>
+                <Button Grid.Column="2" x:Name="btnBrowseNode" Content="浏览"
+                        Style="{StaticResource GhostButton}" Margin="2,0,0,0" Padding="8,6"/>
+              </Grid>
+              <TextBlock x:Name="txtNodeHint" Style="{StaticResource MutedText}"
+                         TextTrimming="CharacterEllipsis" Margin="0,5,0,0"/>
+            </StackPanel>
 
-          <StackPanel Grid.Row="3" Margin="0,12,0,0">
-            <TextBlock Text="安装新版本" Style="{StaticResource SectionTitle}"/>
-            <ComboBox x:Name="cmbAvailable" Height="32"/>
-            <TextBlock Text="安装到 versions\ 目录，不影响全局 npm 与 nvm。"
-                       Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,8,0,0"/>
-          </StackPanel>
+            <StackPanel Grid.Row="3" Margin="0,10,0,0">
+              <TextBlock Text="下载源" Style="{StaticResource SectionTitle}" Margin="2,0,0,6"/>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <ComboBox Grid.Column="0" x:Name="cmbRegistry" Height="32" IsEditable="True" Margin="0"/>
+                <Button Grid.Column="1" x:Name="btnTestRegistry" Content="测速"
+                        Style="{StaticResource GhostButton}" Margin="6,0,0,0" Padding="8,6"/>
+              </Grid>
+              <TextBlock x:Name="txtRegistryHint" Style="{StaticResource MutedText}"
+                         TextTrimming="CharacterEllipsis" Margin="0,5,0,0"/>
+            </StackPanel>
 
-          <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="0,14,0,0">
-            <Button x:Name="btnInstall" Content="下载并安装" Style="{StaticResource PrimaryButton}"/>
-            <Button x:Name="btnRemoveVersion" Content="删除版本" Margin="0"/>
-          </StackPanel>
+            <StackPanel Grid.Row="4" Margin="0,10,0,0">
+              <TextBlock Text="安装新版本" Style="{StaticResource SectionTitle}" Margin="2,0,0,6"/>
+              <ComboBox x:Name="cmbAvailable" Height="32" Margin="0"/>
+              <TextBlock Text="安装到 versions\ 目录，不影响全局 npm 与 nvm。"
+                         Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,5,0,0"/>
+            </StackPanel>
 
-          <TextBlock Grid.Row="5" x:Name="txtInstallState" Text="" Style="{StaticResource MutedText}"
-                     Margin="0,10,0,0" TextWrapping="Wrap"/>
-        </Grid>
+            <StackPanel Grid.Row="5" Orientation="Horizontal" Margin="0,12,0,0">
+              <Button x:Name="btnInstall" Content="下载并安装" Style="{StaticResource PrimaryButton}"/>
+              <Button x:Name="btnRemoveVersion" Content="删除版本" Margin="0"/>
+            </StackPanel>
+
+            <TextBlock Grid.Row="6" x:Name="txtInstallState" Text="" Style="{StaticResource MutedText}"
+                       Margin="0,8,0,0" TextWrapping="Wrap"/>
+          </Grid>
+        </ScrollViewer>
       </Border>
     </Grid>
 

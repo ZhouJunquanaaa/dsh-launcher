@@ -3,6 +3,7 @@ homes/
 instances/
 logs/
 versions/
+.trash/
 settings.json
 launcher.json
 launcher.json.migrated

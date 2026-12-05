@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
     dsh-luncher（GUI）
     - 为每个实例维护独立的 DSH_HOME，互不污染配置/会话/凭证
@@ -79,6 +79,146 @@ public static class DshTaskbar {
 '@ -ErrorAction Stop
 } catch { }
 
+if (-not ('DshFsHelper' -as [type])) {
+    try {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+
+public static class DshFsHelper {
+    private static string NormalizeLongPath(string path) {
+        if (string.IsNullOrEmpty(path)) return path;
+        if (path.StartsWith(@"\\?\") || path.StartsWith(@"\\.\")) return path;
+        string full = Path.GetFullPath(path);
+        if (full.Length < 240) return full;
+        if (full.StartsWith(@"\\")) return @"\\?\UNC\" + full.Substring(2);
+        return @"\\?\" + full;
+    }
+
+    private static bool IsReparsePoint(string path) {
+        try {
+            var attrs = File.GetAttributes(path);
+            return (attrs & FileAttributes.ReparsePoint) != 0;
+        } catch {
+            return false;
+        }
+    }
+
+    public static Task<long> GetDirsSizeAsync(string[] paths, CancellationToken token) {
+        return Task.Run(() => {
+            long total = 0;
+            if (paths == null) return total;
+            var stack = new Stack<string>();
+            foreach (var p in paths) {
+                if (string.IsNullOrEmpty(p)) continue;
+                try {
+                    string np = NormalizeLongPath(p);
+                    if (Directory.Exists(np) && !IsReparsePoint(np)) stack.Push(np);
+                } catch { }
+            }
+            var opts = new EnumerationOptions {
+                IgnoreInaccessible = true,
+                RecurseSubdirectories = false,
+                AttributesToSkip = 0
+            };
+            while (stack.Count > 0) {
+                if (token.IsCancellationRequested) return total;
+                string cur = stack.Pop();
+                try {
+                    foreach (var fi in new DirectoryInfo(cur).EnumerateFileSystemInfos("*", opts)) {
+                        if (token.IsCancellationRequested) return total;
+                        try {
+                            if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                            if ((fi.Attributes & FileAttributes.Directory) != 0) {
+                                stack.Push(NormalizeLongPath(fi.FullName));
+                            } else if (fi is FileInfo file) {
+                                total += file.Length;
+                            }
+                        } catch { }
+                    }
+                } catch { }
+            }
+            return total;
+        }, token);
+    }
+
+    private static void ClearReadOnly(string path, bool isDir) {
+        try {
+            var attrs = File.GetAttributes(path);
+            if ((attrs & (FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System)) != 0) {
+                File.SetAttributes(path, isDir ? FileAttributes.Directory : FileAttributes.Normal);
+            }
+        } catch { }
+    }
+
+    private static void DeleteTreeInternal(string path) {
+        string np = NormalizeLongPath(path);
+        if (!Directory.Exists(np)) {
+            if (File.Exists(np)) {
+                ClearReadOnly(np, false);
+                File.Delete(np);
+            }
+            return;
+        }
+        // 遇到 junction / symlink 直接删除链接本身，绝不递归删目标目录（保护共享工作区和共享会话）
+        if (IsReparsePoint(np)) {
+            Directory.Delete(np, false);
+            return;
+        }
+        ClearReadOnly(np, true);
+        var opts = new EnumerationOptions {
+            IgnoreInaccessible = true,
+            RecurseSubdirectories = false,
+            AttributesToSkip = 0
+        };
+        foreach (var entry in new DirectoryInfo(np).EnumerateFileSystemInfos("*", opts)) {
+            string child = NormalizeLongPath(entry.FullName);
+            bool isDir = (entry.Attributes & FileAttributes.Directory) != 0;
+            bool isReparse = (entry.Attributes & FileAttributes.ReparsePoint) != 0;
+            if (isDir) {
+                if (isReparse) {
+                    Directory.Delete(child, false);
+                } else {
+                    DeleteTreeInternal(child);
+                }
+            } else {
+                ClearReadOnly(child, false);
+                File.Delete(child);
+            }
+        }
+        Directory.Delete(np, false);
+    }
+
+    public static Task<string[]> DeletePathsAsync(string[] paths) {
+        return Task.Run(() => {
+            var failed = new List<string>();
+            if (paths == null) return failed.ToArray();
+            foreach (var raw in paths) {
+                if (string.IsNullOrEmpty(raw)) continue;
+                bool ok = false;
+                for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+                    try {
+                        DeleteTreeInternal(raw);
+                        ok = true;
+                    } catch {
+                        if (attempt == 0) Thread.Sleep(250);
+                    }
+                }
+                if (!ok && (Directory.Exists(NormalizeLongPath(raw)) || File.Exists(NormalizeLongPath(raw)))) {
+                    failed.Add(raw);
+                }
+            }
+            return failed.ToArray();
+        });
+    }
+}
+'@ -ErrorAction Stop
+    } catch { }
+}
+
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
 $script:Root = $PSScriptRoot
@@ -99,6 +239,7 @@ $script:LegacyConfig  = Join-Path $script:DataRoot 'launcher.json'
 $script:VersionsRoot  = Join-Path $script:DataRoot 'versions'
 $script:InstancesRoot = Join-Path $script:DataRoot 'instances'
 $script:LogsRoot      = Join-Path $script:DataRoot 'logs'
+$script:TrashRoot     = Join-Path $script:DataRoot '.trash'
 $script:SeedFiles    = @('settings.yaml', '.credentials.yaml', '.env')
 $script:Running      = @{}
 $script:Install      = $null
@@ -106,6 +247,13 @@ $script:Tail         = @()
 $script:Registry     = $null
 $script:LastHash     = ''
 $script:Headless     = $false
+$script:NodeList     = @()
+$script:UpdatingNodeCombo = $false
+$script:HotUpdate    = $null
+$script:AppUpdateCheck = $null
+$script:PendingRestartVersion = $null
+$script:SkipClosePrompt = $false
+$script:BgDeletes    = New-Object System.Collections.Generic.List[object]
 
 foreach ($d in @($script:VersionsRoot, $script:InstancesRoot, $script:LogsRoot)) {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
@@ -151,6 +299,7 @@ function Update-RegistryHint {
     } else {
         $script:TxtRegistryHint.Text = '当前：' + $label + '  ' + $url
     }
+    $script:TxtRegistryHint.ToolTip = $script:TxtRegistryHint.Text
 }
 
 function Set-Registry ([string]$url) {
@@ -164,7 +313,7 @@ function Set-Registry ([string]$url) {
 }
 
 function New-DefaultConfig {
-    [ordered]@{ version = 2; theme = 'light'; registry = 'https://registry.npmjs.org/' }
+    [ordered]@{ version = 2; theme = 'light'; registry = 'https://registry.npmjs.org/'; nodePath = '' }
 }
 
 function Read-Config {
@@ -177,6 +326,7 @@ function Read-Config {
     $cfg = New-DefaultConfig
     if ($raw.PSObject.Properties['theme'] -and $raw.theme -in @('light', 'dark')) { $cfg.theme = $raw.theme }
     if ($raw.PSObject.Properties['registry'] -and $raw.registry) { $cfg.registry = $raw.registry }
+    if ($raw.PSObject.Properties['nodePath'] -and $raw.nodePath) { $cfg.nodePath = [string]$raw.nodePath }
     return $cfg
 }
 
@@ -339,6 +489,7 @@ function Save-Instance ($inst) {
     }
     if ($inst.bin) { $payload.bin = $inst.bin }
     if ($inst.source) { $payload.source = $inst.source }
+    if ($inst.PSObject.Properties['nodePath'] -and $inst.nodePath) { $payload.nodePath = [string]$inst.nodePath }
     $mode = Get-HomeMode $inst
     if ($mode -ne 'own') { $payload.homeMode = $mode }
     $payload | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $dir 'instance.json') -Encoding utf8
@@ -352,10 +503,407 @@ function Remove-InstanceDir ($inst) {
 
 # ------------------------------------------------------------------ 工具
 
-function Get-NodePath {
+# ------------------------------------------------------------------ Node 版本搜索与选择
+
+function Resolve-RealFilePath ([string]$path) {
+    if (-not $path) { return '' }
+    try {
+        $full = [System.IO.Path]::GetFullPath($path)
+        $fi = [System.IO.FileInfo]::new($full)
+        $fileTarget = $fi.ResolveLinkTarget($true)
+        if ($fileTarget) { $full = $fileTarget.FullName }
+
+        # 解析路径上可能存在的 junction / symlink（例如 fnm aliases\default、nvm symlink、scoop current）
+        $parts = New-Object System.Collections.Generic.List[string]
+        $cur = Split-Path $full -Parent
+        $parts.Add((Split-Path $full -Leaf))
+        $depth = 0
+        while ($cur -and $depth -lt 10) {
+            $depth++
+            $di = [System.IO.DirectoryInfo]::new($cur)
+            if ($di.Exists) {
+                $target = $di.ResolveLinkTarget($true)
+                if ($target) {
+                    $resolved = $target.FullName
+                    for ($i = $parts.Count - 1; $i -ge 0; $i--) {
+                        $resolved = Join-Path $resolved $parts[$i]
+                    }
+                    return [System.IO.Path]::GetFullPath($resolved)
+                }
+            }
+            $parent = Split-Path $cur -Parent
+            if (-not $parent -or $parent -eq $cur) { break }
+            $parts.Add((Split-Path $cur -Leaf))
+            $cur = $parent
+        }
+        return $full
+    } catch {
+        return $path
+    }
+}
+
+function Parse-SemverKey ([string]$versionText) {
+    if ($versionText -and ($versionText -match '(\d+)\.(\d+)\.(\d+)')) {
+        try { return [version]($Matches[1] + '.' + $Matches[2] + '.' + $Matches[3]) } catch { }
+    }
+    return [version]'0.0.0'
+}
+
+function Get-NodeExeInfo ([string]$exePath, [switch]$AllowExecFallback) {
+    if (-not $exePath -or -not (Test-Path $exePath -PathType Leaf)) { return $null }
+    try {
+        $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
+        $isNode = ($vi.ProductName -and $vi.ProductName -like '*Node.js*') -or
+                  ($vi.FileDescription -and $vi.FileDescription -like '*Node.js*')
+        $rawVer = if ($vi.ProductVersion) { $vi.ProductVersion } else { $vi.FileVersion }
+        if ($isNode -and $rawVer -and ($rawVer -match '(\d+\.\d+\.\d+)')) {
+            $ver = 'v' + $Matches[1]
+            return [pscustomobject]@{
+                Version = $ver
+                SortKey = (Parse-SemverKey $ver)
+            }
+        }
+    } catch { }
+
+    if (-not $AllowExecFallback) { return $null }
+    try {
+        $out = & $exePath -v 2>$null | Select-Object -First 1
+        if ($out -and ("$out".Trim() -match '^v?(\d+\.\d+\.\d+)')) {
+            $ver = 'v' + $Matches[1]
+            return [pscustomobject]@{
+                Version = $ver
+                SortKey = (Parse-SemverKey $ver)
+            }
+        }
+    } catch { }
+    return $null
+}
+
+function Find-NodeInstallations {
+    $candidates = New-Object System.Collections.Generic.List[object]
+
+    $addCandidate = {
+        param([string]$exe, [string]$source, [bool]$allowExec = $false)
+        if (-not $exe) { return }
+        if (-not (Test-Path $exe -PathType Leaf)) { return }
+        $candidates.Add([pscustomobject]@{ Path = $exe; Source = $source; AllowExec = $allowExec })
+    }
+
+    $defaultHints = @{}
+    $addDefaultHint = {
+        param([string]$exe)
+        if ($exe -and (Test-Path $exe -PathType Leaf)) {
+            $real = (Resolve-RealFilePath $exe).ToLowerInvariant()
+            if ($real) { $defaultHints[$real] = $true }
+        }
+    }
+
+    # 1. fnm
+    $fnmRoots = @($env:FNM_DIR, (Join-Path $env:APPDATA 'fnm'), (Join-Path $env:LOCALAPPDATA 'fnm'), (Join-Path $env:USERPROFILE '.fnm')) |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+    foreach ($root in $fnmRoots) {
+        & $addDefaultHint (Join-Path $root 'aliases\default\node.exe')
+        $nv = Join-Path $root 'node-versions'
+        if (Test-Path $nv) {
+            foreach ($d in @(Get-ChildItem $nv -Directory -ErrorAction SilentlyContinue)) {
+                $exe1 = Join-Path $d.FullName 'installation\node.exe'
+                $exe2 = Join-Path $d.FullName 'node.exe'
+                if (Test-Path $exe1 -PathType Leaf) { & $addCandidate $exe1 'fnm' $false }
+                elseif (Test-Path $exe2 -PathType Leaf) { & $addCandidate $exe2 'fnm' $false }
+            }
+        }
+    }
+
+    # 2. nvm / nvm-windows
+    $nvmRoots = @($env:NVM_HOME, $env:NVM_ROOT, (Join-Path $env:APPDATA 'nvm'), (Join-Path $env:LOCALAPPDATA 'nvm'), (Join-Path $env:USERPROFILE '.nvm'), 'C:\nvm', 'D:\nvm', 'D:\APPS\nvm') |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+    if ($env:NVM_SYMLINK) { & $addDefaultHint (Join-Path $env:NVM_SYMLINK 'node.exe') }
+    foreach ($root in $nvmRoots) {
+        foreach ($d in @(Get-ChildItem $root -Directory -ErrorAction SilentlyContinue)) {
+            if ($d.Name -eq 'installs') {
+                foreach ($sub in @(Get-ChildItem $d.FullName -Directory -ErrorAction SilentlyContinue)) {
+                    & $addCandidate (Join-Path $sub.FullName 'node.exe') 'nvm' $false
+                }
+            } elseif ($d.Name -match '^v?\d+\.') {
+                & $addCandidate (Join-Path $d.FullName 'node.exe') 'nvm' $false
+            }
+        }
+    }
+
+    # 3. Volta
+    $voltaRoots = @($env:VOLTA_HOME, (Join-Path $env:LOCALAPPDATA 'Volta')) |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+    foreach ($root in $voltaRoots) {
+        $img = Join-Path $root 'tools\image\node'
+        if (Test-Path $img) {
+            foreach ($d in @(Get-ChildItem $img -Directory -ErrorAction SilentlyContinue)) {
+                & $addCandidate (Join-Path $d.FullName 'node.exe') 'Volta' $false
+            }
+        }
+    }
+
+    # 4. nvs
+    $nvsRoots = @($env:NVS_HOME, (Join-Path $env:LOCALAPPDATA 'nvs')) |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+    foreach ($root in $nvsRoots) {
+        $nodeDir = Join-Path $root 'node'
+        if (Test-Path $nodeDir) {
+            foreach ($verDir in @(Get-ChildItem $nodeDir -Directory -ErrorAction SilentlyContinue)) {
+                & $addCandidate (Join-Path $verDir.FullName 'node.exe') 'nvs' $false
+                foreach ($archDir in @(Get-ChildItem $verDir.FullName -Directory -ErrorAction SilentlyContinue)) {
+                    & $addCandidate (Join-Path $archDir.FullName 'node.exe') 'nvs' $false
+                }
+            }
+        }
+    }
+
+    # 5. mise
+    $miseRoots = @($env:MISE_DATA_DIR, (Join-Path $env:LOCALAPPDATA 'mise'), (Join-Path $env:USERPROFILE '.local\share\mise')) |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+    foreach ($root in $miseRoots) {
+        $instDir = Join-Path $root 'installs\node'
+        if (Test-Path $instDir) {
+            foreach ($d in @(Get-ChildItem $instDir -Directory -ErrorAction SilentlyContinue)) {
+                & $addCandidate (Join-Path $d.FullName 'node.exe') 'mise' $false
+                & $addCandidate (Join-Path $d.FullName 'bin\node.exe') 'mise' $false
+            }
+        }
+    }
+
+    # 6. Scoop
+    $scoopRoots = @($env:SCOOP, (Join-Path $env:USERPROFILE 'scoop')) |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+    foreach ($root in $scoopRoots) {
+        $apps = Join-Path $root 'apps'
+        if (Test-Path $apps) {
+            foreach ($appDir in @(Get-ChildItem $apps -Directory -Filter 'nodejs*' -ErrorAction SilentlyContinue)) {
+                & $addDefaultHint (Join-Path $appDir.FullName 'current\node.exe')
+                foreach ($verDir in @(Get-ChildItem $appDir.FullName -Directory -ErrorAction SilentlyContinue)) {
+                    if ($verDir.Name -eq 'current') { continue }
+                    & $addCandidate (Join-Path $verDir.FullName 'node.exe') 'Scoop' $false
+                }
+            }
+        }
+    }
+
+    # 7. 系统默认安装目录
+    foreach ($sysExe in @(
+        (Join-Path $env:ProgramFiles 'nodejs\node.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'nodejs\node.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe')
+    )) {
+        & $addCandidate $sysExe '系统' $false
+    }
+
+    # 8. PATH 中的 node（跳过 Volta/Scoop/mise 等 shim，避免重复或识别错误）
+    $pathNodes = @()
+    foreach ($cmd in @(Get-Command node -All -CommandType Application -ErrorAction SilentlyContinue)) {
+        if ($cmd.Source) { $pathNodes += $cmd.Source }
+    }
+    foreach ($line in @(where.exe node 2>$null)) {
+        $p = "$line".Trim()
+        if ($p) { $pathNodes += $p }
+    }
+    $firstPathMarked = $false
+    foreach ($p in ($pathNodes | Select-Object -Unique)) {
+        if ($p -match '\\(shims|fnm_multishells)\\' -or $p -match '\\Volta\\bin\\node\.exe$') { continue }
+        if (-not $firstPathMarked -and (Test-Path $p -PathType Leaf)) {
+            & $addDefaultHint $p
+            $firstPathMarked = $true
+        }
+        & $addCandidate $p 'PATH' $true
+    }
+
+    # 9. 已保存的自定义路径（全局设置 + 各实例配置）
+    if ($script:Cfg -and $script:Cfg.nodePath) {
+        & $addCandidate ([string]$script:Cfg.nodePath) '自定义' $true
+    }
+    foreach ($inst in @(Get-Instances)) {
+        if ($inst.PSObject.Properties['nodePath'] -and $inst.nodePath) {
+            & $addCandidate ([string]$inst.nodePath) '自定义' $true
+        }
+    }
+
+    # 去重并读取版本号
+    $seen = @{}
+    $results = @()
+    foreach ($item in $candidates) {
+        $realPath = Resolve-RealFilePath $item.Path
+        if (-not $realPath) { continue }
+        $key = $realPath.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+
+        $info = Get-NodeExeInfo $realPath -AllowExecFallback:($item.AllowExec)
+        if (-not $info) { continue }
+        $seen[$key] = $true
+
+        $isDefault = $defaultHints.ContainsKey($key)
+        $tag = if ($isDefault) { $item.Source + ' · 默认' } else { $item.Source }
+        $results += [pscustomobject]@{
+            Version   = $info.Version
+            SortKey   = $info.SortKey
+            Path      = $realPath
+            Source    = $item.Source
+            IsDefault = $isDefault
+            Display   = ($info.Version + '  (' + $tag + ')')
+        }
+    }
+
+    $sorted = @($results | Sort-Object -Property @{ Expression = { $_.SortKey }; Descending = $true }, @{ Expression = { $_.Path }; Ascending = $true })
+    $script:NodeList = $sorted
+    return $sorted
+}
+
+function Get-NodeEntryByPath ([string]$path) {
+    if (-not $path) { return $null }
+    $real = (Resolve-RealFilePath $path).ToLowerInvariant()
+    foreach ($n in @($script:NodeList)) {
+        if ($n.Path.ToLowerInvariant() -eq $real) { return $n }
+    }
+    if (Test-Path $path -PathType Leaf) {
+        $resolved = Resolve-RealFilePath $path
+        $info = Get-NodeExeInfo $resolved -AllowExecFallback
+        $ver = if ($info) { $info.Version } else { '自定义' }
+        $key = if ($info) { $info.SortKey } else { [version]'0.0.0' }
+        return [pscustomobject]@{
+            Version   = $ver
+            SortKey   = $key
+            Path      = $resolved
+            Source    = '自定义'
+            IsDefault = $false
+            Display   = ($ver + '  (自定义)')
+        }
+    }
+    return $null
+}
+
+function Get-DefaultNodeEntry {
+    if ($script:Cfg -and $script:Cfg.nodePath -and (Test-Path $script:Cfg.nodePath -PathType Leaf)) {
+        return (Get-NodeEntryByPath $script:Cfg.nodePath)
+    }
+    if ($script:NodeList.Count -eq 0) { $null = Find-NodeInstallations }
+    $def = $script:NodeList | Where-Object { $_.IsDefault } | Select-Object -First 1
+    if ($def) { return $def }
+    if ($script:NodeList.Count -gt 0) { return $script:NodeList[0] }
     $cmd = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $cmd) { throw 'PATH 中找不到 node.exe' }
-    return $cmd.Source
+    if ($cmd) { return (Get-NodeEntryByPath $cmd.Source) }
+    return $null
+}
+
+function Get-NodePath ($inst = $null) {
+    if ($inst -and $inst.PSObject.Properties['nodePath'] -and $inst.nodePath) {
+        $custom = [string]$inst.nodePath
+        if (Test-Path $custom -PathType Leaf) { return $custom }
+        throw ('实例指定的 Node 不存在：' + $custom + [Environment]::NewLine + '请右键该实例重新选择 Node 版本。')
+    }
+    $entry = Get-DefaultNodeEntry
+    if ($entry -and (Test-Path $entry.Path -PathType Leaf)) { return $entry.Path }
+    throw '未找到可用的 node.exe。请安装 Node.js，或在右侧「Node 版本」点击「扫描」或「浏览」选择。'
+}
+
+function Get-InstanceNodeLabel ($inst) {
+    if ($inst -and $inst.PSObject.Properties['nodePath'] -and $inst.nodePath) {
+        if (-not (Test-Path $inst.nodePath -PathType Leaf)) { return '路径失效' }
+        $entry = Get-NodeEntryByPath ([string]$inst.nodePath)
+        if ($entry) { return $entry.Version }
+        return '自定义'
+    }
+    $def = Get-DefaultNodeEntry
+    if ($def) { return ($def.Version + ' (默认)') }
+    return '未找到'
+}
+
+function Update-NodeHint {
+    if (-not $script:TxtNodeHint) { return }
+    $entry = Get-DefaultNodeEntry
+    if ($entry) {
+        $script:TxtNodeHint.Text = $entry.Path
+        $script:TxtNodeHint.ToolTip = $entry.Version + ' (' + $entry.Source + ')' + [Environment]::NewLine + $entry.Path
+    } else {
+        $script:TxtNodeHint.Text = '未检测到 Node.js，请点击「扫描」或「浏览」'
+        $script:TxtNodeHint.ToolTip = $null
+    }
+}
+
+function Refresh-NodeList ([switch]$LogResult) {
+    $nodes = @(Find-NodeInstallations)
+    if ($script:CmbNode) {
+        $script:UpdatingNodeCombo = $true
+        try {
+            $script:CmbNode.ItemsSource = $nodes
+            $script:CmbNode.DisplayMemberPath = 'Display'
+            $target = Get-DefaultNodeEntry
+            if ($target) {
+                $targetKey = $target.Path.ToLowerInvariant()
+                $matched = $null
+                foreach ($n in $nodes) {
+                    if ($n.Path.ToLowerInvariant() -eq $targetKey) { $matched = $n; break }
+                }
+                if ($matched) { $script:CmbNode.SelectedItem = $matched }
+                elseif ($nodes.Count -gt 0) { $script:CmbNode.SelectedIndex = 0 }
+            } elseif ($nodes.Count -gt 0) {
+                $script:CmbNode.SelectedIndex = 0
+            }
+        } finally {
+            $script:UpdatingNodeCombo = $false
+        }
+    }
+    Update-NodeHint
+    if ($script:LstInstances) { Refresh-InstanceList }
+    if ($LogResult -and $script:TxtLog) {
+        if ($nodes.Count -gt 0) {
+            $vers = ($nodes | ForEach-Object { $_.Version }) -join '、'
+            Append-Log ('自动搜索到 ' + $nodes.Count + ' 个 Node 版本：' + $vers + [Environment]::NewLine)
+        } else {
+            Append-Log ('未在本机搜索到 Node.js，可点击「浏览」手动指定 node.exe。' + [Environment]::NewLine)
+        }
+    }
+}
+
+function Set-DefaultNode ([string]$nodePath) {
+    if (-not $nodePath) { return }
+    $real = Resolve-RealFilePath $nodePath
+    if ($real -ne $script:Cfg.nodePath) {
+        $script:Cfg.nodePath = $real
+        Save-Config
+        $entry = Get-NodeEntryByPath $real
+        $ver = if ($entry) { $entry.Version + '  ' } else { '' }
+        Append-Log ('默认 Node 切换为 ' + $ver + $real + [Environment]::NewLine)
+    }
+    Update-NodeHint
+    if ($script:LstInstances) { Refresh-InstanceList }
+}
+
+function Select-NodeExeDialog {
+    $dlg = [Microsoft.Win32.OpenFileDialog]::new()
+    $dlg.Title = '选择 node.exe'
+    $dlg.Filter = 'Node.js (node.exe)|node.exe|可执行文件 (*.exe)|*.exe'
+    $dlg.CheckFileExists = $true
+    if ($dlg.ShowDialog() -ne $true) { return $null }
+    $picked = $dlg.FileName
+    $info = Get-NodeExeInfo $picked -AllowExecFallback
+    if (-not $info) {
+        [System.Windows.MessageBox]::Show('所选文件无法识别为有效的 Node.js：' + [Environment]::NewLine + $picked, '选择 Node') | Out-Null
+        return $null
+    }
+    return (Resolve-RealFilePath $picked)
+}
+
+function Set-InstanceNode ($inst, [string]$nodePath) {
+    $clean = if ($nodePath) { Resolve-RealFilePath $nodePath } else { '' }
+    $current = if ($inst.PSObject.Properties['nodePath'] -and $inst.nodePath) { [string]$inst.nodePath } else { '' }
+    if ($clean -eq $current) { return }
+
+    $inst | Add-Member -NotePropertyName nodePath -NotePropertyValue $clean -Force
+    Save-Instance $inst | Out-Null
+    Refresh-InstanceList
+    if ($clean) {
+        $entry = Get-NodeEntryByPath $clean
+        $ver = if ($entry) { $entry.Version + '  ' } else { '' }
+        Append-Log ('实例 ' + $inst.name + ' Node 改为 ' + $ver + $clean + [Environment]::NewLine)
+    } else {
+        Append-Log ('实例 ' + $inst.name + ' Node 改为跟随全局默认' + [Environment]::NewLine)
+    }
 }
 
 function New-ThemeDictionary ([string]$name) {
@@ -483,76 +1031,421 @@ function Compare-AppVersion ([string]$left, [string]$right) {
 }
 
 function Update-AppVersionLabel {
-    if (-not $script:BtnAppUpdate) { return }
     $current = Get-AppVersion
+    if ($script:TxtAppVersion) { $script:TxtAppVersion.Text = 'v' + $current }
+    if (-not $script:BtnAppUpdate) { return }
+
+    if ($script:HotUpdate) {
+        $script:BtnAppUpdate.Content = '升级中...'
+        $script:BtnAppUpdate.Style = $script:Window.FindResource('PrimaryButton')
+        $script:BtnAppUpdate.IsEnabled = $false
+        return
+    }
+    if ($script:AppUpdateCheck) {
+        $script:BtnAppUpdate.Content = '检查中...'
+        $script:BtnAppUpdate.Style = $script:Window.FindResource('SecondaryButton')
+        $script:BtnAppUpdate.IsEnabled = $false
+        return
+    }
+    $script:BtnAppUpdate.IsEnabled = $true
+    if ($script:PendingRestartVersion) {
+        $script:BtnAppUpdate.Content = '重启到 v' + $script:PendingRestartVersion
+        $script:BtnAppUpdate.Style = $script:Window.FindResource('PrimaryButton')
+        return
+    }
     if ($script:LatestRelease -and (Compare-AppVersion $script:LatestRelease.tag_name $current) -gt 0) {
-        $script:BtnAppUpdate.Content = '更新到 ' + $script:LatestRelease.tag_name
-        $script:BtnAppUpdate.SetResourceReference([System.Windows.Controls.Control]::ForegroundProperty, 'AccentBrush')
+        $script:BtnAppUpdate.Content = '升级到 ' + $script:LatestRelease.tag_name
+        $script:BtnAppUpdate.Style = $script:Window.FindResource('PrimaryButton')
     } else {
-        $script:BtnAppUpdate.Content = 'v' + $current
-        $script:BtnAppUpdate.SetResourceReference([System.Windows.Controls.Control]::ForegroundProperty, 'MutedBrush')
+        $script:BtnAppUpdate.Content = '检查 APP 更新'
+        $script:BtnAppUpdate.Style = $script:Window.FindResource('SecondaryButton')
     }
 }
 
 function Check-AppUpdate ([switch]$Silent) {
-    $current = Get-AppVersion
-    try {
-        $script:LatestRelease = Invoke-RestMethod 'https://api.github.com/repos/ZhouJunquanaaa/dsh-launcher/releases/latest' -Headers @{ 'User-Agent' = 'dsh-luncher'; 'Accept' = 'application/vnd.github+json' } -TimeoutSec 20
-    } catch {
-        if (-not $Silent) { [System.Windows.MessageBox]::Show('检查更新失败：' + $_.Exception.Message, '检查更新') | Out-Null }
+    if ($script:AppUpdateCheck -or $script:HotUpdate) { return }
+    $client = [System.Net.Http.HttpClient]::new()
+    $client.Timeout = [TimeSpan]::FromSeconds(20)
+    $client.DefaultRequestHeaders.UserAgent.ParseAdd('dsh-luncher')
+    $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
+    $task = $client.GetStringAsync('https://api.github.com/repos/ZhouJunquanaaa/dsh-launcher/releases/latest')
+    $script:AppUpdateCheck = @{
+        Client = $client
+        Task   = $task
+        Silent = [bool]$Silent
+    }
+    if (-not $Silent) {
+        Append-Log ('正在检查 APP 更新...' + [Environment]::NewLine)
+        Update-AppVersionLabel
+    }
+}
+
+function Step-AppUpdateCheck {
+    $state = $script:AppUpdateCheck
+    if (-not $state -or -not $state.Task -or -not $state.Task.IsCompleted) { return }
+
+    $task = $state.Task
+    $client = $state.Client
+    $silent = $state.Silent
+    $script:AppUpdateCheck = $null
+
+    if ($task.IsFaulted -or $task.IsCanceled) {
+        try { if ($client) { $client.Dispose() } } catch { }
+        Update-AppVersionLabel
+        $errMsg = if ($task.Exception -and $task.Exception.InnerException) { $task.Exception.InnerException.Message } else { '请求超时或被取消' }
+        if (-not $silent) {
+            Append-Log ('检查 APP 更新失败：' + $errMsg + [Environment]::NewLine)
+            [System.Windows.MessageBox]::Show('检查 APP 更新失败：' + $errMsg, '检查 APP 更新') | Out-Null
+        }
         return
+    }
+
+    $json = ''
+    try {
+        $json = $task.GetAwaiter().GetResult()
+        $script:LatestRelease = $json | ConvertFrom-Json
+    } catch {
+        Update-AppVersionLabel
+        if (-not $silent) {
+            [System.Windows.MessageBox]::Show('解析更新信息失败：' + $_.Exception.Message, '检查 APP 更新') | Out-Null
+        }
+        return
+    } finally {
+        try { if ($client) { $client.Dispose() } } catch { }
     }
 
     Update-AppVersionLabel
-    $latest = $script:LatestRelease.tag_name
-    if ((Compare-AppVersion $latest $current) -le 0) {
-        if (-not $Silent) { [System.Windows.MessageBox]::Show('已是最新版本 v' + $current, '检查更新') | Out-Null }
+    $current = Get-AppVersion
+    $latest = [string]$script:LatestRelease.tag_name
+    if (-not $latest -or (Compare-AppVersion $latest $current) -le 0) {
+        if (-not $silent) {
+            Append-Log ('APP 已是最新版本 v' + $current + [Environment]::NewLine)
+            [System.Windows.MessageBox]::Show('当前已是最新版本 v' + $current, '检查 APP 更新') | Out-Null
+        }
         return
     }
 
-    Append-Log ('发现新版本 ' + $latest + '（当前 v' + $current + '）' + [Environment]::NewLine)
-    if (-not $Silent) { Start-AppUpdate }
+    Append-Log ('发现 APP 新版本 ' + $latest + '（当前 v' + $current + '），点击右上角「升级到 ' + $latest + '」即可热更新。' + [Environment]::NewLine)
+    if (-not $silent) { Start-AppUpdate }
+}
+
+function Get-HotUpdateUrls ($release) {
+    $urls = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    $addUrl = {
+        param([string]$label, [string]$url)
+        if (-not $url) { return }
+        if ($seen.ContainsKey($url)) { return }
+        $seen[$url] = $true
+        $urls.Add([pscustomobject]@{ Label = $label; Url = $url })
+    }
+
+    # 优先使用轻量的热更新 zip / 便携包
+    $zipAssets = @($release.assets | Where-Object { $_.name -like '*.zip' -and $_.browser_download_url })
+    $preferred = @($zipAssets | Where-Object { $_.name -like '*update*' }) +
+                 @($zipAssets | Where-Object { $_.name -like '*portable*' }) +
+                 $zipAssets
+    foreach ($a in $preferred) {
+        & $addUrl $a.name $a.browser_download_url
+    }
+
+    # 回退到 GitHub 自动为 tag 生成的源码归档（无需额外上传 zip 也能热更新）
+    if ($release.tag_name) {
+        $tag = [string]$release.tag_name
+        & $addUrl ('tag 归档 ' + $tag) ('https://codeload.github.com/ZhouJunquanaaa/dsh-launcher/zip/refs/tags/' + $tag)
+    }
+    if ($release.zipball_url) {
+        & $addUrl 'GitHub zipball' ([string]$release.zipball_url)
+    }
+    return $urls.ToArray()
+}
+
+function Test-DirWritable ([string]$dir) {
+    $probe = Join-Path $dir ('.write-test-' + [guid]::NewGuid().ToString('N'))
+    try {
+        [System.IO.File]::WriteAllText($probe, 'ok')
+        Remove-Item $probe -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Apply-HotUpdateZip ([string]$zipPath, [string]$targetVersion, [string]$destRoot) {
+    if (-not (Test-Path $zipPath -PathType Leaf)) { throw ('更新包不存在：' + $zipPath) }
+    if (-not (Test-DirWritable $destRoot)) {
+        throw ('安装目录没有写入权限，无法执行热更新：' + $destRoot)
+    }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $stage = Join-Path $env:TEMP ('dsh-hotupdate-' + [guid]::NewGuid().ToString('N'))
+    $extractDir = Join-Path $stage 'extract'
+    $backupDir = Join-Path $stage 'backup'
+    New-Item -ItemType Directory -Path $extractDir, $backupDir -Force | Out-Null
+
+    try {
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+
+        # 定位包含 dsh-luncher.ps1 + ui.xaml 的源根目录（兼容扁平包与 GitHub zipball 子目录）
+        $sourceRoot = $null
+        if ((Test-Path (Join-Path $extractDir 'dsh-luncher.ps1') -PathType Leaf) -and
+            (Test-Path (Join-Path $extractDir 'ui.xaml') -PathType Leaf)) {
+            $sourceRoot = $extractDir
+        } else {
+            foreach ($sub in @(Get-ChildItem $extractDir -Directory -ErrorAction SilentlyContinue)) {
+                if ((Test-Path (Join-Path $sub.FullName 'dsh-luncher.ps1') -PathType Leaf) -and
+                    (Test-Path (Join-Path $sub.FullName 'ui.xaml') -PathType Leaf)) {
+                    $sourceRoot = $sub.FullName
+                    break
+                }
+            }
+        }
+        if (-not $sourceRoot) {
+            throw '更新包结构无效：缺少 dsh-luncher.ps1 或 ui.xaml。'
+        }
+
+        # 1. 静态校验必需文件、PowerShell 语法和 XAML 格式，防止损坏文件覆盖现网
+        foreach ($req in @('dsh-luncher.ps1', 'ui.xaml', 'themes\light.xaml', 'themes\dark.xaml')) {
+            $reqPath = Join-Path $sourceRoot $req
+            if (-not (Test-Path $reqPath -PathType Leaf) -or ((Get-Item $reqPath).Length -eq 0)) {
+                throw ('更新包缺少必需文件或文件为空：' + $req)
+            }
+        }
+
+        $parseErrors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sourceRoot 'dsh-luncher.ps1'), [ref]$null, [ref]$parseErrors)
+        if ($parseErrors -and $parseErrors.Count -gt 0) {
+            throw ('更新包中的 dsh-luncher.ps1 存在语法错误：' + $parseErrors[0].Message)
+        }
+
+        $xamlText = Get-Content (Join-Path $sourceRoot 'ui.xaml') -Raw -Encoding utf8
+        try {
+            $null = [xml]$xamlText
+            if ([System.Threading.Thread]::CurrentThread.ApartmentState -eq [System.Threading.ApartmentState]::STA) {
+                $null = [System.Windows.Markup.XamlReader]::Parse($xamlText)
+            }
+        } catch {
+            throw ('更新包中的 ui.xaml 校验失败：' + $_.Exception.Message)
+        }
+
+        # 2. 只替换白名单程序文件，绝不触碰 data-dir.txt、settings.json、instances\、versions\、logs\ 等用户数据
+        $plan = @()
+        foreach ($rel in @('dsh-luncher.ps1', 'ui.xaml', 'dsh-luncher.cmd', 'launcher.ico', 'version.txt', 'README.md', 'LICENSE')) {
+            $srcFile = Join-Path $sourceRoot $rel
+            if (Test-Path $srcFile -PathType Leaf) {
+                $plan += [pscustomobject]@{ Rel = $rel; Src = $srcFile; Dst = (Join-Path $destRoot $rel); BestEffort = $false }
+            }
+        }
+        $srcThemes = Join-Path $sourceRoot 'themes'
+        if (Test-Path $srcThemes) {
+            foreach ($tf in @(Get-ChildItem $srcThemes -Filter '*.xaml' -File -ErrorAction SilentlyContinue)) {
+                $rel = Join-Path 'themes' $tf.Name
+                $plan += [pscustomobject]@{ Rel = $rel; Src = $tf.FullName; Dst = (Join-Path $destRoot $rel); BestEffort = $false }
+            }
+        }
+        $srcExe = Join-Path $sourceRoot 'dsh-luncher.exe'
+        if (Test-Path $srcExe -PathType Leaf) {
+            $plan += [pscustomobject]@{ Rel = 'dsh-luncher.exe'; Src = $srcExe; Dst = (Join-Path $destRoot 'dsh-luncher.exe'); BestEffort = $true }
+        }
+
+        # 3. 备份旧文件并执行替换；任何核心文件失败时自动完整回滚
+        $backedUp = @()
+        $newlyCreated = @()
+        $updated = @()
+
+        try {
+            foreach ($item in $plan) {
+                if (Test-Path $item.Dst -PathType Leaf) {
+                    $bakFile = Join-Path $backupDir $item.Rel
+                    $bakParent = Split-Path $bakFile -Parent
+                    if ($bakParent -and -not (Test-Path $bakParent)) { New-Item -ItemType Directory -Path $bakParent -Force | Out-Null }
+                    Copy-Item -Path $item.Dst -Destination $bakFile -Force
+                    $backedUp += [pscustomobject]@{ Bak = $bakFile; Dst = $item.Dst }
+                } else {
+                    $newlyCreated += $item.Dst
+                }
+            }
+
+            foreach ($item in $plan) {
+                $dstParent = Split-Path $item.Dst -Parent
+                if ($dstParent -and -not (Test-Path $dstParent)) { New-Item -ItemType Directory -Path $dstParent -Force | Out-Null }
+                try {
+                    Copy-Item -Path $item.Src -Destination $item.Dst -Force
+                    $updated += $item.Rel
+                } catch {
+                    if ($item.BestEffort) { continue }
+                    throw
+                }
+            }
+
+            $cleanVer = if ($targetVersion) { ($targetVersion.Trim() -replace '^v', '') } else { '' }
+            if ($cleanVer) {
+                $verDst = Join-Path $destRoot 'version.txt'
+                if (-not ($backedUp | Where-Object { $_.Dst -eq $verDst }) -and (Test-Path $verDst -PathType Leaf)) {
+                    $bakVer = Join-Path $backupDir 'version.txt'
+                    Copy-Item -Path $verDst -Destination $bakVer -Force
+                    $backedUp += [pscustomobject]@{ Bak = $bakVer; Dst = $verDst }
+                }
+                Set-Content -Path $verDst -Value $cleanVer -Encoding utf8 -NoNewline
+                if ($updated -notcontains 'version.txt') { $updated += 'version.txt' }
+            }
+        } catch {
+            # 回滚所有已修改文件
+            foreach ($b in $backedUp) {
+                try { Copy-Item -Path $b.Bak -Destination $b.Dst -Force } catch { }
+            }
+            foreach ($nf in $newlyCreated) {
+                try { if (Test-Path $nf) { Remove-Item -Path $nf -Force } } catch { }
+            }
+            throw ('热更新写入失败（已自动回滚到原版本）：' + $_.Exception.Message)
+        }
+
+        $finalVer = if ($targetVersion) { ($targetVersion.Trim() -replace '^v', '') } else { Get-AppVersion }
+        return [pscustomobject]@{
+            Version      = $finalVer
+            UpdatedFiles = $updated
+        }
+    } finally {
+        Remove-Directory $stage | Out-Null
+    }
+}
+
+function Restart-Launcher ([string]$newVersion) {
+    $active = @($script:Running.Keys)
+    if ($active.Count -gt 0) {
+        $msg = '热更新已完成（v' + $newVersion + '）。' + [Environment]::NewLine + [Environment]::NewLine +
+            '当前还有 ' + $active.Count + ' 个 dsh 实例在运行，重启启动器时一并停止吗？' + [Environment]::NewLine +
+            '（选「否」会保留实例在后台继续运行并立即重启启动器；选「取消」则稍后手动重启）'
+        $answer = [System.Windows.MessageBox]::Show($msg, '重启以完成热更新', 'YesNoCancel', 'Question')
+        if ($answer -eq 'Cancel') {
+            $script:PendingRestartVersion = $newVersion
+            Update-AppVersionLabel
+            Append-Log ('已延后重启，点击右上角「重启到 v' + $newVersion + '」可随时生效。' + [Environment]::NewLine)
+            return
+        }
+        if ($answer -eq 'Yes') {
+            foreach ($n in $active) { Stop-Instance $n }
+        }
+    }
+
+    $exePath = Join-Path $script:Root 'dsh-luncher.exe'
+    $ps1Path = Join-Path $script:Root 'dsh-luncher.ps1'
+    $escapedExe = $exePath -replace "'", "''"
+    $escapedPs1 = $ps1Path -replace "'", "''"
+
+    # 等待当前进程退出后再拉起新进程，避免两个窗口重叠闪烁
+    $launchPart = if (Test-Path $exePath -PathType Leaf) {
+        "Start-Process -FilePath '$escapedExe'"
+    } else {
+        "Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','$escapedPs1') -WindowStyle Hidden"
+    }
+    $helper = 'try { Wait-Process -Id ' + $PID + ' -Timeout 5 -ErrorAction SilentlyContinue } catch { Start-Sleep -Milliseconds 500 }; ' + $launchPart
+    Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-Command', $helper) -WindowStyle Hidden
+
+    $script:SkipClosePrompt = $true
+    Append-Log ('正在重启 dsh-luncher（v' + $newVersion + '）...' + [Environment]::NewLine)
+    Start-Sleep -Milliseconds 200
+    $script:Window.Close()
+}
+
+function Start-HotUpdateDownload ($state) {
+    $entry = $state.Urls[$state.UrlIndex]
+    $client = [System.Net.Http.HttpClient]::new()
+    $client.Timeout = [TimeSpan]::FromSeconds(120)
+    $client.DefaultRequestHeaders.UserAgent.ParseAdd('dsh-luncher')
+    $state.Client = $client
+    $state.Task = $client.GetByteArrayAsync($entry.Url)
+    Append-Log ('下载热更新包（' + $entry.Label + '）...' + [Environment]::NewLine)
 }
 
 function Start-AppUpdate {
+    if ($script:HotUpdate) { return }
+    if ($script:PendingRestartVersion) {
+        Restart-Launcher $script:PendingRestartVersion
+        return
+    }
     $release = $script:LatestRelease
     if (-not $release) { return }
     $current = Get-AppVersion
 
     $answer = [System.Windows.MessageBox]::Show(
         '发现新版本 ' + $release.tag_name + '（当前 v' + $current + '）。' + [Environment]::NewLine + [Environment]::NewLine +
-        '现在下载并安装？装完会自动重新打开。',
-        '检查更新', 'YesNo', 'Question')
+        '立即执行热更新？更新完成后仅需重启启动器，无需下载和重新运行安装包，现有实例与配置不受影响。',
+        '热更新', 'YesNo', 'Question')
     if ($answer -ne 'Yes') { return }
 
-    $asset = @($release.assets | Where-Object { $_.name -like '*.exe' }) | Select-Object -First 1
-    if (-not $asset) {
-        [System.Windows.MessageBox]::Show('该版本没有提供安装包。', '检查更新') | Out-Null
+    $urls = @(Get-HotUpdateUrls $release)
+    if ($urls.Count -eq 0) {
+        [System.Windows.MessageBox]::Show('该版本没有可用的热更新源。', '热更新') | Out-Null
         return
     }
 
-    $target = Join-Path $env:TEMP $asset.name
-    Append-Log ('下载 ' + $asset.name + ' ...' + [Environment]::NewLine)
+    $state = @{
+        Release  = $release
+        Version  = ([string]$release.tag_name -replace '^v', '')
+        Urls     = $urls
+        UrlIndex = 0
+        Client   = $null
+        Task     = $null
+    }
+    $script:HotUpdate = $state
+    Update-AppVersionLabel
+    Start-HotUpdateDownload $state
+}
+
+function Step-HotUpdate {
+    $state = $script:HotUpdate
+    if (-not $state -or -not $state.Task -or -not $state.Task.IsCompleted) { return }
+
+    $task = $state.Task
+    $client = $state.Client
+    $entry = $state.Urls[$state.UrlIndex]
+
+    if ($task.IsFaulted -or $task.IsCanceled) {
+        try { if ($client) { $client.Dispose() } } catch { }
+        $errMsg = if ($task.Exception -and $task.Exception.InnerException) { $task.Exception.InnerException.Message } else { '下载被取消或超时' }
+        Append-Log ('热更新源 ' + $entry.Label + ' 下载失败：' + $errMsg + [Environment]::NewLine)
+
+        if (($state.UrlIndex + 1) -lt $state.Urls.Count) {
+            $state.UrlIndex++
+            Start-HotUpdateDownload $state
+            return
+        }
+
+        $script:HotUpdate = $null
+        Update-AppVersionLabel
+        [System.Windows.MessageBox]::Show('热更新下载失败：' + $errMsg, '热更新') | Out-Null
+        return
+    }
+
+    $bytes = $null
     try {
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $target -TimeoutSec 300 -UseBasicParsing
+        $bytes = $task.GetAwaiter().GetResult()
     } catch {
-        [System.Windows.MessageBox]::Show('下载失败：' + $_.Exception.Message, '检查更新') | Out-Null
+        try { if ($client) { $client.Dispose() } } catch { }
+        $script:HotUpdate = $null
+        Update-AppVersionLabel
+        [System.Windows.MessageBox]::Show('读取更新包失败：' + $_.Exception.Message, '热更新') | Out-Null
         return
     }
+    try { if ($client) { $client.Dispose() } } catch { }
+    $script:HotUpdate = $null
 
-    $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=desktopicon', ('/DIR="' + $script:Root + '"'))
-    if (Test-Path (Join-Path $script:Root 'data-dir.txt')) {
-        $arguments += ('/DATADIR="' + $script:DataRoot + '"')
+    $tempZip = Join-Path $env:TEMP ('dsh-luncher-hotupdate-' + [guid]::NewGuid().ToString('N') + '.zip')
+    try {
+        [System.IO.File]::WriteAllBytes($tempZip, $bytes)
+        Append-Log ('更新包下载完成（' + (Format-Size $bytes.Length) + '），正在校验并替换程序文件...' + [Environment]::NewLine)
+        $result = Apply-HotUpdateZip $tempZip $state.Version $script:Root
+        Append-Log ('热更新完成（v' + $result.Version + '，已更新 ' + $result.UpdatedFiles.Count + ' 个文件）。' + [Environment]::NewLine)
+        Update-AppVersionLabel
+        Restart-Launcher $result.Version
+    } catch {
+        Update-AppVersionLabel
+        Write-Crash 'Step-HotUpdate' $_
+        [System.Windows.MessageBox]::Show('热更新失败：' + $_.Exception.Message, '热更新') | Out-Null
+    } finally {
+        if (Test-Path $tempZip) { Remove-Item $tempZip -Force -ErrorAction SilentlyContinue }
     }
-
-    $exePath = Join-Path $script:Root 'dsh-luncher.exe'
-    $quoted = ($arguments | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ','
-    $helper = 'Start-Process -FilePath ''' + $target + ''' -ArgumentList @(' + $quoted + ') -Wait; Start-Process -FilePath ''' + $exePath + ''''
-    Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-Command', $helper) -WindowStyle Hidden
-
-    Append-Log ('已启动安装程序，程序即将退出。' + [Environment]::NewLine)
-    Start-Sleep -Milliseconds 400
-    $script:Window.Close()
 }
 
 function Set-InstanceHomeMode ($inst, [string]$mode) {
@@ -685,11 +1578,19 @@ function Edit-InstancePort ($inst) {
 }
 
 function Get-NpmPath {
+    $nodeEntry = Get-DefaultNodeEntry
+    if ($nodeEntry -and $nodeEntry.Path) {
+        $nodeDir = Split-Path $nodeEntry.Path -Parent
+        foreach ($name in @('npm.cmd', 'npm.exe', 'npm')) {
+            $candidate = Join-Path $nodeDir $name
+            if (Test-Path $candidate -PathType Leaf) { return $candidate }
+        }
+    }
     foreach ($name in @('npm.cmd', 'npm.exe', 'npm')) {
         $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($cmd) { return $cmd.Source }
     }
-    throw 'PATH 中找不到 npm，请确认已安装 Node.js。'
+    throw '找不到 npm，请确认已安装 Node.js 或在右侧「Node 版本」中选择可用的 Node。'
 }
 
 function Test-PortOpen ([int]$port) {
@@ -883,7 +1784,9 @@ function Start-Instance ($inst) {
     $base = Join-Path $script:LogsRoot ($inst.name + '-' + $stamp)
     $outLog = $base + '.out.log'
     $errLog = $base + '.err.log'
-    $node = Get-NodePath
+    $node = Get-NodePath $inst
+    $nodeEntry = Get-NodeEntryByPath $node
+    $nodeVerText = if ($nodeEntry) { $nodeEntry.Version } else { '' }
     $port = [int]$inst.port
 
     # 端口被占用：如果是上次没退干净的同一个版本，直接清掉；否则明确报错
@@ -920,7 +1823,9 @@ function Start-Instance ($inst) {
         $workDir = if ($inst.cwd -and (Test-Path $inst.cwd)) { $inst.cwd } else { $script:Root }
     }
 
-    $proc = Start-Process -FilePath $node -ArgumentList $argList -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru -Environment @{ DSH_HOME = $homePath; DSH_LAUNCHER_INSTANCE = $inst.name } -WorkingDirectory $workDir
+    $nodeDir = Split-Path $node -Parent
+    $childPath = if ($env:PATH) { $nodeDir + ';' + $env:PATH } else { $nodeDir }
+    $proc = Start-Process -FilePath $node -ArgumentList $argList -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru -Environment @{ DSH_HOME = $homePath; DSH_LAUNCHER_INSTANCE = $inst.name; PATH = $childPath } -WorkingDirectory $workDir
 
     $script:Running[$inst.name] = @{
         Process = $proc
@@ -938,6 +1843,7 @@ function Start-Instance ($inst) {
     $script:TxtLog.Clear()
     $script:TxtLogPath.Text = $outLog
     Append-Log ('启动 ' + $inst.name + '  (' + $inst.dshVersion + ')' + [Environment]::NewLine)
+    Append-Log ('Node     = ' + $(if ($nodeVerText) { $nodeVerText + '  ' } else { '' }) + $node + [Environment]::NewLine)
     Append-Log ('DSH_HOME = ' + $homePath + [Environment]::NewLine)
     Append-Log ('端口     = ' + $port + [Environment]::NewLine + [Environment]::NewLine)
     Refresh-InstanceList
@@ -982,6 +1888,7 @@ function Refresh-InstanceList {
         $rows += [pscustomobject]@{
             Name    = $inst.name
             Version = $label
+            Node    = (Get-InstanceNodeLabel $inst)
             Port    = $inst.port
             Status  = $status
             Home    = (Get-InstanceHome $inst)
@@ -1020,7 +1927,7 @@ function Refresh-VersionList {
     if ($items.Count -gt 0) { $script:CmbAvailable.SelectedIndex = 0 }
 
     if ($script:Registry) {
-        $script:LblLatest.Text = '最新版本：' + $script:Registry.Latest
+        $script:LblLatest.Text = 'dsh 最新：' + $script:Registry.Latest
     }
 }
 
@@ -1040,7 +1947,9 @@ function Install-Version ([string]$version) {
     $npm = Get-NpmPath
     $spec = '@deepseek-ai/dsh@' + $version
     $registry = Get-RegistryUrl
-    $proc = Start-Process -FilePath $npm -ArgumentList @('i', '-g', $spec, '--prefix', $target, '--registry', $registry, '--no-audit', '--no-fund') -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru
+    $npmDir = Split-Path $npm -Parent
+    $installPath = if ($env:PATH) { $npmDir + ';' + $env:PATH } else { $npmDir }
+    $proc = Start-Process -FilePath $npm -ArgumentList @('i', '-g', $spec, '--prefix', $target, '--registry', $registry, '--no-audit', '--no-fund') -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru -Environment @{ PATH = $installPath }
 
     $script:Install = @{ Process = $proc; Version = $version; Log = $outLog }
     $script:Tail = @(
@@ -1048,7 +1957,7 @@ function Install-Version ([string]$version) {
         @{ Path = $errLog; Pos = 0 }
     )
     $script:TxtLog.Clear()
-    $script:TxtLogPath.Text = $log
+    $script:TxtLogPath.Text = $outLog
     Append-Log ('npm install @deepseek-ai/dsh@' + $version + ' -> ' + $target + [Environment]::NewLine)
     $script:TxtInstallState.Text = '正在安装 ' + $version + ' ...'
     $script:BtnInstall.IsEnabled = $false
@@ -1083,6 +1992,84 @@ function Remove-Directory ([string]$path) {
     }
 }
 
+function Move-ToTrash ([string]$path) {
+    if (-not $path -or -not (Test-Path $path)) { return $null }
+    try {
+        $srcRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($path))
+        $trashRootDrive = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($script:TrashRoot))
+        if ($srcRoot -and $trashRootDrive -and $srcRoot.Equals($trashRootDrive, [System.StringComparison]::OrdinalIgnoreCase)) {
+            if (-not (Test-Path $script:TrashRoot)) {
+                $di = New-Item -ItemType Directory -Path $script:TrashRoot -Force
+                try { $di.Attributes = $di.Attributes -bor [System.IO.FileAttributes]::Hidden } catch { }
+            }
+            $leaf = Split-Path $path -Leaf
+            $dest = Join-Path $script:TrashRoot (([guid]::NewGuid().ToString('N').Substring(0, 8)) + '-' + $leaf)
+            [System.IO.Directory]::Move($path, $dest)
+            return $dest
+        }
+    } catch { }
+    return $path
+}
+
+function Start-BackgroundDelete ([string]$label, [string[]]$paths, [switch]$Silent) {
+    $valid = @($paths | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)
+    if ($valid.Count -eq 0) { return }
+    $task = [DshFsHelper]::DeletePathsAsync([string[]]$valid)
+    $script:BgDeletes.Add([pscustomobject]@{
+        Label     = $label
+        Paths     = $valid
+        Task      = $task
+        Silent    = [bool]$Silent
+        StartedAt = (Get-Date)
+    })
+    if (-not $Silent -and $script:TxtInstallState -and -not $script:Install) {
+        $script:TxtInstallState.Text = '后台清理 ' + $label + ' 中...'
+    }
+}
+
+function Step-BackgroundDeletes {
+    if ($script:BgDeletes.Count -eq 0) { return }
+    for ($i = $script:BgDeletes.Count - 1; $i -ge 0; $i--) {
+        $job = $script:BgDeletes[$i]
+        if (-not $job.Task.IsCompleted) { continue }
+        $script:BgDeletes.RemoveAt($i)
+
+        $failed = @()
+        try {
+            $res = $job.Task.GetAwaiter().GetResult()
+            if ($res) { $failed = @($res) }
+        } catch {
+            $failed = @($job.Paths)
+        }
+
+        if ($job.Silent) { continue }
+
+        $elapsed = [math]::Round(((Get-Date) - $job.StartedAt).TotalSeconds, 1)
+        if ($failed.Count -eq 0) {
+            Append-Log ('后台清理完成：' + $job.Label + '（耗时 ' + $elapsed + ' 秒）' + [Environment]::NewLine)
+            if ($script:TxtInstallState -and -not $script:Install -and $script:BgDeletes.Count -eq 0) {
+                $script:TxtInstallState.Text = '已清理 ' + $job.Label
+            }
+        } else {
+            Append-Log ('后台清理部分失败（' + $job.Label + '），以下路径可能正被占用：' + [Environment]::NewLine)
+            foreach ($fp in $failed) { Append-Log ('  ! ' + $fp + [Environment]::NewLine) }
+            if ($script:TxtInstallState -and -not $script:Install -and $script:BgDeletes.Count -eq 0) {
+                $script:TxtInstallState.Text = '部分文件被占用，稍后会自动重试清理'
+            }
+        }
+        Refresh-VersionList
+        Refresh-InstanceList
+    }
+}
+
+function Start-TrashCleanup {
+    if (-not (Test-Path $script:TrashRoot)) { return }
+    $leftovers = @(Get-ChildItem $script:TrashRoot -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    if ($leftovers.Count -gt 0) {
+        Start-BackgroundDelete '残留临时目录' $leftovers -Silent
+    }
+}
+
 function Get-VersionUsage ([string]$version) {
     $all = @(Get-Instances | Where-Object { $_.dshVersion -eq $version })
     return [pscustomobject]@{
@@ -1091,7 +2078,7 @@ function Get-VersionUsage ([string]$version) {
     }
 }
 
-function Show-RemoveVersionDialog ([string]$version, [long]$versionSize, $npmInstances, $sourceInstances, [long]$homeSize, [long]$sourceSize) {
+function Show-RemoveVersionDialog ([string]$version, [string]$versionDir, $npmInstances, $sourceInstances) {
     $dlg = [System.Windows.Window]::new()
     $dlg.Title = '删除版本 ' + $version
     $dlg.Width = 580
@@ -1114,7 +2101,7 @@ function Show-RemoveVersionDialog ([string]$version, [long]$versionSize, $npmIns
     $panel.Children.Add($title) | Out-Null
 
     $dirText = [System.Windows.Controls.TextBlock]::new()
-    $dirText.Text = '版本目录：versions\' + $version + '（' + (Format-Size $versionSize) + '）'
+    $dirText.Text = '版本目录：versions\' + $version + '（计算大小中...）'
     $dirText.TextWrapping = 'Wrap'
     $dirText.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
     $dirText.Margin = [System.Windows.Thickness]::new(0, 0, 0, 14)
@@ -1127,9 +2114,9 @@ function Show-RemoveVersionDialog ([string]$version, [long]$versionSize, $npmIns
     $chkInstances.Margin = [System.Windows.Thickness]::new(0, 0, 0, 8)
     $instText = [System.Windows.Controls.TextBlock]::new()
     $instText.TextWrapping = 'Wrap'
+    $npmNames = ($npmInstances | ForEach-Object { $_.name }) -join '、'
     if ($npmInstances.Count -gt 0) {
-        $names = ($npmInstances | ForEach-Object { $_.name }) -join '、'
-        $instText.Text = '同时删除 ' + $npmInstances.Count + ' 个 npm 实例（' + $names + '）及其配置目录（' + (Format-Size $homeSize) + '）'
+        $instText.Text = '同时删除 ' + $npmInstances.Count + ' 个 npm 实例（' + $npmNames + '）及其配置目录（计算大小中...）'
     } else {
         $instText.Text = '没有 npm 实例使用该版本'
     }
@@ -1142,9 +2129,9 @@ function Show-RemoveVersionDialog ([string]$version, [long]$versionSize, $npmIns
     $chkSources.Margin = [System.Windows.Thickness]::new(0, 0, 0, 8)
     $srcText = [System.Windows.Controls.TextBlock]::new()
     $srcText.TextWrapping = 'Wrap'
+    $srcPathsText = ($sourceInstances | ForEach-Object { $_.source }) -join [Environment]::NewLine
     if ($sourceInstances.Count -gt 0) {
-        $paths = ($sourceInstances | ForEach-Object { $_.source }) -join [Environment]::NewLine
-        $srcText.Text = '同时删除 ' + $sourceInstances.Count + ' 个源码实例的源码目录和配置目录（' + (Format-Size $sourceSize) + '）：' + [Environment]::NewLine + $paths
+        $srcText.Text = '同时删除 ' + $sourceInstances.Count + ' 个源码实例的源码目录和配置目录（计算大小中...）：' + [Environment]::NewLine + $srcPathsText
     } else {
         $srcText.Text = '没有关联的源码目录'
     }
@@ -1180,6 +2167,61 @@ function Show-RemoveVersionDialog ([string]$version, [long]$versionSize, $npmIns
     $dlg.Content = $panel
     $script:RemoveChoice = $null
 
+    # 后台异步计算各目录体积，不阻塞弹窗弹出与点击操作
+    $cts = [System.Threading.CancellationTokenSource]::new()
+    $verTask = [DshFsHelper]::GetDirsSizeAsync([string[]]@($versionDir), $cts.Token)
+
+    $homePaths = @()
+    foreach ($inst in @($npmInstances)) {
+        if ((Get-HomeMode $inst) -in @('own', 'workspaces')) {
+            $homePaths += (Get-InstanceHome $inst)
+        }
+    }
+    $homeTask = if ($homePaths.Count -gt 0) { [DshFsHelper]::GetDirsSizeAsync([string[]]$homePaths, $cts.Token) } else { $null }
+
+    $srcPaths = @()
+    foreach ($inst in @($sourceInstances)) {
+        if ($inst.source) { $srcPaths += $inst.source }
+        if ((Get-HomeMode $inst) -in @('own', 'workspaces')) {
+            $srcPaths += (Get-InstanceHome $inst)
+        }
+    }
+    $srcTask = if ($srcPaths.Count -gt 0) { [DshFsHelper]::GetDirsSizeAsync([string[]]$srcPaths, $cts.Token) } else { $null }
+
+    $sizeState = @{
+        VerDone  = $false
+        HomeDone = ($null -eq $homeTask)
+        SrcDone  = ($null -eq $srcTask)
+    }
+
+    $sizeTimer = [System.Windows.Threading.DispatcherTimer]::new()
+    $sizeTimer.Interval = [TimeSpan]::FromMilliseconds(100)
+    $sizeTimer.Add_Tick({
+        if (-not $sizeState.VerDone -and $verTask.IsCompleted) {
+            $sizeState.VerDone = $true
+            $sz = if ($verTask.IsCompletedSuccessfully) { Format-Size $verTask.Result } else { '未知大小' }
+            $dirText.Text = '版本目录：versions\' + $version + '（' + $sz + '）'
+        }
+        if (-not $sizeState.HomeDone -and $homeTask -and $homeTask.IsCompleted) {
+            $sizeState.HomeDone = $true
+            $sz = if ($homeTask.IsCompletedSuccessfully) { Format-Size $homeTask.Result } else { '未知大小' }
+            $instText.Text = '同时删除 ' + $npmInstances.Count + ' 个 npm 实例（' + $npmNames + '）及其配置目录（' + $sz + '）'
+        }
+        if (-not $sizeState.SrcDone -and $srcTask -and $srcTask.IsCompleted) {
+            $sizeState.SrcDone = $true
+            $sz = if ($srcTask.IsCompletedSuccessfully) { Format-Size $srcTask.Result } else { '未知大小' }
+            $srcText.Text = '同时删除 ' + $sourceInstances.Count + ' 个源码实例的源码目录和配置目录（' + $sz + '）：' + [Environment]::NewLine + $srcPathsText
+        }
+        if ($sizeState.VerDone -and $sizeState.HomeDone -and $sizeState.SrcDone) { $sizeTimer.Stop() }
+    }.GetNewClosure())
+
+    $dlg.Add_Loaded({ $sizeTimer.Start() }.GetNewClosure())
+    $dlg.Add_Closed({
+        try { $sizeTimer.Stop() } catch { }
+        try { $cts.Cancel() } catch { }
+        try { $cts.Dispose() } catch { }
+    }.GetNewClosure())
+
     $btnOk.Add_Click({
         $script:RemoveChoice = [pscustomobject]@{
             DeleteInstances = [bool]$script:ChkInstances.IsChecked
@@ -1199,25 +2241,47 @@ function Show-RemoveVersionDialog ([string]$version, [long]$versionSize, $npmIns
 function Remove-Version ([string]$version, [bool]$deleteInstances, [bool]$deleteSources) {
     $usage = Get-VersionUsage $version
     $removed = @()
+    $toDelete = @()
 
     foreach ($inst in @($usage.Npm) + @($usage.Source)) {
         if ($script:Running[$inst.name]) { Stop-Instance $inst.name }
     }
 
+    # 先在同盘瞬间重命名移入 .trash（毫秒级），立刻刷新界面，再交给后台线程慢慢删文件
     $versionDir = Join-Path $script:VersionsRoot $version
-    if (Remove-Directory $versionDir) { $removed += ('versions\' + $version) }
+    if (Test-Path $versionDir) {
+        $staged = Move-ToTrash $versionDir
+        if ($staged) {
+            $toDelete += $staged
+            $removed += ('versions\' + $version)
+        }
+    }
 
     if ($deleteInstances) {
         foreach ($inst in $usage.Npm) {
-            Remove-InstanceDir $inst
+            $instDir = if ($inst.dir) { $inst.dir } else { Get-InstanceDir $inst.name }
+            if (Test-Path $instDir) {
+                $staged = Move-ToTrash $instDir
+                if ($staged) { $toDelete += $staged }
+            }
             $removed += ('实例 ' + $inst.name)
         }
     }
 
     if ($deleteSources) {
         foreach ($inst in $usage.Source) {
-            if (Remove-Directory $inst.source) { $removed += ('source ' + $inst.source) }
-            Remove-InstanceDir $inst
+            if ($inst.source -and (Test-Path $inst.source)) {
+                $stagedSrc = Move-ToTrash $inst.source
+                if ($stagedSrc) {
+                    $toDelete += $stagedSrc
+                    $removed += ('source ' + $inst.source)
+                }
+            }
+            $instDir = if ($inst.dir) { $inst.dir } else { Get-InstanceDir $inst.name }
+            if (Test-Path $instDir) {
+                $staged = Move-ToTrash $instDir
+                if ($staged) { $toDelete += $staged }
+            }
             $removed += ('实例 ' + $inst.name)
         }
     }
@@ -1225,22 +2289,17 @@ function Remove-Version ([string]$version, [bool]$deleteInstances, [bool]$delete
     Refresh-InstanceList
     Refresh-VersionList
 
-    Append-Log ([Environment]::NewLine + '已删除版本 ' + $version + [Environment]::NewLine)
+    Append-Log ([Environment]::NewLine + '已移除版本 ' + $version + '（后台清理磁盘文件中...）' + [Environment]::NewLine)
     foreach ($item in $removed) { Append-Log ('  - ' + $item + [Environment]::NewLine) }
+
+    Start-BackgroundDelete ('版本 ' + $version) $toDelete
 }
 
 function Invoke-RemoveVersion ([string]$version) {
     $usage = Get-VersionUsage $version
     $versionDir = Join-Path $script:VersionsRoot $version
-    $versionSize = Get-DirSize $versionDir
 
-    $homeSize = [long]0
-    foreach ($inst in @($usage.Npm) + @($usage.Source)) { $homeSize += (Get-DirSize (Get-InstanceHome $inst)) }
-
-    $sourceSize = [long]0
-    foreach ($inst in $usage.Source) { $sourceSize += (Get-DirSize $inst.source) }
-
-    $choice = Show-RemoveVersionDialog $version $versionSize $usage.Npm $usage.Source $homeSize $sourceSize
+    $choice = Show-RemoveVersionDialog $version $versionDir $usage.Npm $usage.Source
     if (-not $choice) { return }
 
     Remove-Version $version $choice.DeleteInstances $choice.DeleteSources
@@ -1251,8 +2310,9 @@ function Invoke-RemoveVersion ([string]$version) {
 function Show-AddDialog {
     $dlg = [System.Windows.Window]::new()
     $dlg.Title = '新增实例'
-    $dlg.Width = 480
-    $dlg.Height = 330
+    $dlg.Width = 500
+    $dlg.SizeToContent = 'Height'
+    $dlg.ResizeMode = 'NoResize'
     $dlg.WindowStartupLocation = 'CenterOwner'
     $dlg.Resources.MergedDictionaries.Add((New-ThemeDictionary $script:Theme))
     $dlg.SetResourceReference([System.Windows.Window]::BackgroundProperty, 'WindowBrush')
@@ -1261,7 +2321,7 @@ function Show-AddDialog {
 
     $grid = [System.Windows.Controls.Grid]::new()
     $grid.Margin = [System.Windows.Thickness]::new(18)
-    foreach ($i in 0..6) {
+    foreach ($i in 0..7) {
         $rd = [System.Windows.Controls.RowDefinition]::new()
         $rd.Height = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Auto)
         $grid.RowDefinitions.Add($rd)
@@ -1273,9 +2333,8 @@ function Show-AddDialog {
     $versions = @(Get-InstalledVersions | ForEach-Object { $_.Version })
     $defaultName = 'instance-' + (Get-Instances).Count
 
-    $labels = @('名称', 'dsh 版本', '端口', '工作目录')
-    $boxes = @()
-    for ($i = 0; $i -lt 4; $i++) {
+    $labels = @('名称', 'dsh 版本', '端口', '工作目录', 'Node 版本')
+    for ($i = 0; $i -lt 5; $i++) {
         $tb = [System.Windows.Controls.TextBlock]::new()
         $tb.Text = $labels[$i]
         $tb.VerticalAlignment = 'Center'
@@ -1310,18 +2369,32 @@ function Show-AddDialog {
     [System.Windows.Controls.Grid]::SetRow($txtCwd, 3); [System.Windows.Controls.Grid]::SetColumn($txtCwd, 1)
     $grid.Children.Add($txtCwd) | Out-Null
 
+    $defNode = Get-DefaultNodeEntry
+    $defLabel = if ($defNode) { '跟随全局默认 (' + $defNode.Version + ')' } else { '跟随全局默认' }
+    $nodeChoices = @([pscustomobject]@{ Display = $defLabel; Path = '' })
+    foreach ($n in @($script:NodeList)) {
+        $nodeChoices += [pscustomobject]@{ Display = $n.Display; Path = $n.Path }
+    }
+    $cmbDlgNode = [System.Windows.Controls.ComboBox]::new()
+    $cmbDlgNode.ItemsSource = $nodeChoices
+    $cmbDlgNode.DisplayMemberPath = 'Display'
+    $cmbDlgNode.SelectedIndex = 0
+    $cmbDlgNode.Margin = [System.Windows.Thickness]::new(0, 6, 0, 6)
+    [System.Windows.Controls.Grid]::SetRow($cmbDlgNode, 4); [System.Windows.Controls.Grid]::SetColumn($cmbDlgNode, 1)
+    $grid.Children.Add($cmbDlgNode) | Out-Null
+
     $modeLabel = [System.Windows.Controls.TextBlock]::new()
     $modeLabel.Text = '配置来源'
     $modeLabel.VerticalAlignment = 'Center'
     $modeLabel.Margin = [System.Windows.Thickness]::new(0, 6, 8, 6)
-    [System.Windows.Controls.Grid]::SetRow($modeLabel, 4); [System.Windows.Controls.Grid]::SetColumn($modeLabel, 0)
+    [System.Windows.Controls.Grid]::SetRow($modeLabel, 5); [System.Windows.Controls.Grid]::SetColumn($modeLabel, 0)
     $grid.Children.Add($modeLabel) | Out-Null
 
     $cmbMode = [System.Windows.Controls.ComboBox]::new()
     $cmbMode.ItemsSource = @('独立配置', '共享工作区', '桌面端配置')
     $cmbMode.SelectedIndex = 0
     $cmbMode.Margin = [System.Windows.Thickness]::new(0, 6, 0, 6)
-    [System.Windows.Controls.Grid]::SetRow($cmbMode, 4); [System.Windows.Controls.Grid]::SetColumn($cmbMode, 1)
+    [System.Windows.Controls.Grid]::SetRow($cmbMode, 5); [System.Windows.Controls.Grid]::SetColumn($cmbMode, 1)
     $grid.Children.Add($cmbMode) | Out-Null
 
     $modeHint = [System.Windows.Controls.TextBlock]::new()
@@ -1330,14 +2403,14 @@ function Show-AddDialog {
     $modeHint.FontSize = 11
     $modeHint.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
     $modeHint.Margin = [System.Windows.Thickness]::new(0, 0, 0, 4)
-    [System.Windows.Controls.Grid]::SetRow($modeHint, 5); [System.Windows.Controls.Grid]::SetColumn($modeHint, 1)
+    [System.Windows.Controls.Grid]::SetRow($modeHint, 6); [System.Windows.Controls.Grid]::SetColumn($modeHint, 1)
     $grid.Children.Add($modeHint) | Out-Null
 
     $panel = [System.Windows.Controls.StackPanel]::new()
     $panel.Orientation = 'Horizontal'
     $panel.HorizontalAlignment = 'Right'
     $panel.Margin = [System.Windows.Thickness]::new(0, 10, 0, 0)
-    [System.Windows.Controls.Grid]::SetRow($panel, 6)
+    [System.Windows.Controls.Grid]::SetRow($panel, 7)
     [System.Windows.Controls.Grid]::SetColumn($panel, 1)
 
     $btnOk = [System.Windows.Controls.Button]::new()
@@ -1369,12 +2442,14 @@ function Show-AddDialog {
         if (-not [int]::TryParse($script:DlgPort.Text.Trim(), [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
             [System.Windows.MessageBox]::Show('端口无效。', '提示') | Out-Null; return
         }
+        $pickedNode = $script:DlgNode.SelectedItem
         $script:DlgResult = [pscustomobject]@{
             Name      = $name
             Version   = [string]$script:DlgVer.SelectedItem
             Port      = $port
-            Cwd      = $script:DlgCwd.Text.Trim()
-            HomeMode = @('own', 'workspaces', 'desktop')[[Math]::Max(0, $script:DlgMode.SelectedIndex)]
+            Cwd       = $script:DlgCwd.Text.Trim()
+            NodePath  = $(if ($pickedNode -and $pickedNode.Path) { [string]$pickedNode.Path } else { '' })
+            HomeMode  = @('own', 'workspaces', 'desktop')[[Math]::Max(0, $script:DlgMode.SelectedIndex)]
         }
         $script:DlgWindow.Close()
     })
@@ -1384,6 +2459,7 @@ function Show-AddDialog {
     $script:DlgVer = $cmbVer
     $script:DlgPort = $txtPort
     $script:DlgCwd = $txtCwd
+    $script:DlgNode = $cmbDlgNode
     $script:DlgMode = $cmbMode
 
     $dlg.ShowDialog() | Out-Null
@@ -1415,6 +2491,11 @@ function Import-Local {
         if (-not $p) { continue }
         $base = if ([System.IO.Path]::GetExtension($p)) { Split-Path $p -Parent } else { $p }
         $pkg = Join-Path $base 'node_modules\@deepseek-ai\dsh\package.json'
+        if (Test-Path $pkg) { $candidates += $pkg }
+    }
+    foreach ($n in @(Find-NodeInstallations)) {
+        $nodeDir = Split-Path $n.Path -Parent
+        $pkg = Join-Path $nodeDir 'node_modules\@deepseek-ai\dsh\package.json'
         if (Test-Path $pkg) { $candidates += $pkg }
     }
 
@@ -1516,18 +2597,27 @@ $script:Window = $window
 $script:Theme = $(if ($script:Cfg.theme -in @('light', 'dark')) { $script:Cfg.theme } else { 'light' })
 Set-Theme $script:Theme
 
+$script:CmbNode = $window.FindName('cmbNode')
+$script:TxtNodeHint = $window.FindName('txtNodeHint')
+$script:MenuNodeVersion = $window.FindName('menuNodeVersion')
+Refresh-NodeList
+
 $script:CmbRegistry = $window.FindName('cmbRegistry')
 $script:TxtRegistryHint = $window.FindName('txtRegistryHint')
 $script:CmbRegistry.ItemsSource = @($script:Registries | ForEach-Object { $_.Name })
 $script:CmbRegistry.Text = Get-RegistryLabel (Get-RegistryUrl)
 Update-RegistryHint
 
+$script:TxtAppVersion = $window.FindName('txtAppVersion')
 $script:BtnAppUpdate = $window.FindName('btnAppUpdate')
 $script:LatestRelease = $null
 Update-AppVersionLabel
 
 function Update-Tick {
     Read-NewLog
+    Step-AppUpdateCheck
+    Step-HotUpdate
+    Step-BackgroundDeletes
 
     foreach ($name in @($script:Running.Keys)) {
         $r = $script:Running[$name]
@@ -1578,8 +2668,8 @@ function Update-Tick {
     $hash = @()
     foreach ($inst in (Get-Instances)) {
         $r = $script:Running[$inst.name]
-        $s = 'stopped'
-        if ($r) { $s = if ($r.Process.HasExited) { 'exited' } elseif ($r.Ready) { 'ready' } else { 'starting' } }
+        $s = '已停止'
+        if ($r) { $s = if ($r.Process.HasExited) { '已退出' } elseif ($r.Ready) { '运行中' } else { '启动中' } }
         $hash += $inst.name + ':' + $s
     }
     if (($hash -join '|') -ne $script:LastHash) { Refresh-InstanceList }
@@ -1623,6 +2713,7 @@ $window.FindName('btnAdd').Add_Click({
         port       = $result.Port
         cwd        = $result.Cwd
         notes      = ''
+        nodePath   = $result.NodePath
         homeMode   = $result.HomeMode
     })
     $homePath = Join-Path $created 'home'
@@ -1639,8 +2730,13 @@ $window.FindName('btnRemove').Add_Click({
         '确认', 'YesNo', 'Warning')
     if ($answer -ne 'Yes') { return }
     if ($script:Running[$inst.name]) { Stop-Instance $inst.name }
-    Remove-InstanceDir $inst
+    $instDir = if ($inst.dir) { $inst.dir } else { Get-InstanceDir $inst.name }
+    $staged = Move-ToTrash $instDir
     Refresh-InstanceList
+    if ($staged) {
+        Append-Log ('已移除实例 ' + $inst.name + '（后台清理目录中...）' + [Environment]::NewLine)
+        Start-BackgroundDelete ('实例 ' + $inst.name) @($staged)
+    }
 })
 
 $window.FindName('btnImport').Add_Click({ Import-Local })
@@ -1697,6 +2793,105 @@ $window.FindName('menuOpenFolder').Add_Click({
     }
 })
 
+$window.FindName('ctxInstances').Add_Opened({
+    try {
+        $inst = Get-SelectedInstance
+        $menu = $script:MenuNodeVersion
+        $menu.Items.Clear()
+        if (-not $inst) { $menu.IsEnabled = $false; return }
+        $menu.IsEnabled = $true
+
+        $instNodePath = if ($inst.PSObject.Properties['nodePath'] -and $inst.nodePath) { (Resolve-RealFilePath ([string]$inst.nodePath)).ToLowerInvariant() } else { '' }
+        $def = Get-DefaultNodeEntry
+        $defText = if ($def) { '跟随全局默认 (' + $def.Version + ')' } else { '跟随全局默认' }
+
+        $miDef = [System.Windows.Controls.MenuItem]::new()
+        $miDef.Header = $defText
+        $miDef.IsCheckable = $true
+        $miDef.IsChecked = (-not $instNodePath)
+        $miDef.Add_Click({
+            try {
+                $sel = Get-SelectedInstance
+                if ($sel) { Set-InstanceNode $sel '' }
+            } catch { Show-Error 'menuNodeDefault' $_ }
+        })
+        $menu.Items.Add($miDef) | Out-Null
+
+        if ($script:NodeList.Count -gt 0) {
+            $menu.Items.Add([System.Windows.Controls.Separator]::new()) | Out-Null
+            foreach ($n in @($script:NodeList)) {
+                $mi = [System.Windows.Controls.MenuItem]::new()
+                $mi.Header = $n.Display
+                $mi.ToolTip = $n.Path
+                $mi.IsCheckable = $true
+                $mi.IsChecked = ($instNodePath -and $n.Path.ToLowerInvariant() -eq $instNodePath)
+                $targetPath = $n.Path
+                $mi.Add_Click({
+                    try {
+                        $sel = Get-SelectedInstance
+                        if ($sel) { Set-InstanceNode $sel $targetPath }
+                    } catch { Show-Error 'menuNodePick' $_ }
+                }.GetNewClosure())
+                $menu.Items.Add($mi) | Out-Null
+            }
+        }
+
+        $menu.Items.Add([System.Windows.Controls.Separator]::new()) | Out-Null
+
+        $miBrowse = [System.Windows.Controls.MenuItem]::new()
+        $miBrowse.Header = '浏览选择 node.exe…'
+        $miBrowse.Add_Click({
+            try {
+                $sel = Get-SelectedInstance
+                if (-not $sel) { return }
+                $picked = Select-NodeExeDialog
+                if (-not $picked) { return }
+                Set-InstanceNode $sel $picked
+                Refresh-NodeList
+            } catch { Show-Error 'menuNodeBrowse' $_ }
+        })
+        $menu.Items.Add($miBrowse) | Out-Null
+
+        $miScan = [System.Windows.Controls.MenuItem]::new()
+        $miScan.Header = '重新扫描本机 Node'
+        $miScan.Add_Click({
+            try { Refresh-NodeList -LogResult } catch { Show-Error 'menuNodeScan' $_ }
+        })
+        $menu.Items.Add($miScan) | Out-Null
+    } catch {
+        Show-Error 'ctxInstances' $_
+    }
+})
+
+$script:CmbNode.Add_SelectionChanged({
+    if ($script:UpdatingNodeCombo) { return }
+    try {
+        $picked = $script:CmbNode.SelectedItem
+        if ($picked -and $picked.Path) { Set-DefaultNode $picked.Path }
+    } catch {
+        Show-Error 'cmbNode' $_
+    }
+})
+
+$window.FindName('btnScanNode').Add_Click({
+    try {
+        Refresh-NodeList -LogResult
+    } catch {
+        Show-Error 'btnScanNode' $_
+    }
+})
+
+$window.FindName('btnBrowseNode').Add_Click({
+    try {
+        $picked = Select-NodeExeDialog
+        if (-not $picked) { return }
+        Set-DefaultNode $picked
+        Refresh-NodeList
+    } catch {
+        Show-Error 'btnBrowseNode' $_
+    }
+})
+
 $window.FindName('cmbRegistry').Add_SelectionChanged({
     try {
         $picked = Resolve-RegistryInput $script:CmbRegistry.Text
@@ -1728,7 +2923,9 @@ $window.FindName('btnTestRegistry').Add_Click({
 
 $window.FindName('btnAppUpdate').Add_Click({
     try {
-        if ($script:LatestRelease -and (Compare-AppVersion $script:LatestRelease.tag_name (Get-AppVersion)) -gt 0) {
+        if ($script:PendingRestartVersion) {
+            Restart-Launcher $script:PendingRestartVersion
+        } elseif ($script:LatestRelease -and (Compare-AppVersion $script:LatestRelease.tag_name (Get-AppVersion)) -gt 0) {
             Start-AppUpdate
         } else {
             Check-AppUpdate
@@ -1786,13 +2983,13 @@ $window.FindName('btnAddSource').Add_Click({
 })
 
 $window.FindName('btnCheckUpdate').Add_Click({
-    $script:LblLatest.Text = '最新版本：检查中...'
+    $script:LblLatest.Text = 'dsh 最新：检查中...'
     try {
         $script:Registry = Get-RegistryInfo
         Refresh-VersionList
         Append-Log ('registry 最新版本：' + $script:Registry.Latest + '   next：' + $script:Registry.Next + '   alpha：' + $script:Registry.Alpha + [Environment]::NewLine)
     } catch {
-        $script:LblLatest.Text = '最新版本：检查失败'
+        $script:LblLatest.Text = 'dsh 最新：检查失败'
         Append-Log ('检查更新失败：' + $_.Exception.Message + [Environment]::NewLine)
     }
 })
@@ -1825,6 +3022,7 @@ $window.FindName('btnRemoveVersion').Add_Click({
 
 $window.Add_Closing({
     param($s, $e)
+    if ($script:SkipClosePrompt) { return }
     $active = @($script:Running.Keys)
     if ($active.Count -eq 0) { return }
     $answer = [System.Windows.MessageBox]::Show('还有 ' + $active.Count + ' 个实例在运行，退出时一并停止？', '确认', 'YesNoCancel')
@@ -1833,6 +3031,19 @@ $window.Add_Closing({
 })
 
 $window.Add_ContentRendered({
+    try { Start-TrashCleanup } catch { }
+
+    try {
+        if ($script:NodeList.Count -gt 0) {
+            $vers = ($script:NodeList | ForEach-Object { $_.Version }) -join '、'
+            $def = Get-DefaultNodeEntry
+            $curText = if ($def) { '，当前使用 ' + $def.Version } else { '' }
+            Append-Log ('已检测到 ' + $script:NodeList.Count + ' 个本机 Node 版本（' + $vers + '）' + $curText + [Environment]::NewLine)
+        } else {
+            Append-Log ('未在本机检测到 Node.js，请点击右侧「扫描」或「浏览」选择 node.exe。' + [Environment]::NewLine)
+        }
+    } catch { }
+
     try {
         Check-AppUpdate -Silent
     } catch { }
@@ -1842,7 +3053,7 @@ $window.Add_ContentRendered({
         Refresh-VersionList
         Append-Log ('已连接 registry，最新版本 ' + $script:Registry.Latest + [Environment]::NewLine)
     } catch {
-        $script:LblLatest.Text = '最新版本：离线'
+        $script:LblLatest.Text = 'dsh 最新：离线'
         Append-Log ('无法连接 registry：' + $_.Exception.Message + [Environment]::NewLine)
     }
 })
@@ -1854,6 +3065,12 @@ if ($SmokeTest) {
     Write-Output 'SMOKE OK'
     Write-Output ('instances=' + (Get-Instances).Count)
     Write-Output ('versions=' + ((Get-InstalledVersions).Count))
+    Write-Output ('nodes=' + ($script:NodeList.Count))
+    foreach ($n in @($script:NodeList)) {
+        Write-Output ('node=' + $n.Version + '|' + $n.Source + '|' + $n.IsDefault + '|' + $n.Path)
+    }
+    $def = Get-DefaultNodeEntry
+    Write-Output ('default_node=' + $(if ($def) { $def.Version + '|' + $def.Path } else { 'none' }))
     exit 0
 }
 

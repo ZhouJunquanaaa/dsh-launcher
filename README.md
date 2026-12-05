@@ -90,27 +90,29 @@ logs\                 每次启动的 stdout / stderr 日志
 | 添加源码 | 选 deepseek-harness 目录，以 tsx 直跑源码 |
 | 删除 | 只删配置，保留 home 目录 |
 | 导入本机 | 扫描 nvm 安装的 dsh，生成实例 |
-| 检查更新 | 查 registry 的 dist-tags（latest / next / alpha），右侧可一键装到 `versions\` |
+| 检查 dsh 更新 | 查 registry 的 dist-tags（latest / next / alpha），右侧可一键装到 `versions\` |
+| 检查 APP 更新 | 异步检查 GitHub 最新版本；发现新版本时自动变为高亮的「升级到 vX.Y.Z」，点击直接热更新并重启 |
 | 改端口 | 启动前给选中实例换监听端口（右键菜单里也有「修改端口…」） |
 | 删除版本 | 删除已安装的 dsh 版本；可勾选连带删除使用它的实例、配置目录（DSH_HOME）和源码 checkout |
+| Node 版本 | 自动扫描本机 Node.js（fnm / nvm / Volta / nvs / mise / Scoop / 系统安装 / PATH），支持下拉切换全局默认 Node、「扫描」重新搜索、「浏览」手动指定 `node.exe` |
 | 下载源 | 切换 npm 镜像；「测速」测当前源的响应延迟 |
-| 版本号按钮（如 `v1.6.0`） | 检查启动器自身更新；有新版时变成「更新到 vX.Y.Z」，点击一键更新 |
 
-实例列表上**右键**还有两项：**切换共享配置**、**打开实例目录**。
+实例列表上**右键**还可以：**修改端口…**、**Node 版本**（为单个实例单独指定 Node 或跟随全局默认）、**配置来源**、**打开实例目录**。
 
 > dsh web 启动时会打印 `http://127.0.0.1:<port>/?token=...`，启动器会从日志里抓这个 token，直接用裸地址打开会过不了浏览器信任校验。
 
-## 自更新
+## 热更新
 
-标题栏右上角的版本号按钮：
+标题栏右上角的「检查 APP 更新」按钮支持应用内热更新，无需重新下载安装包或再次运行安装向导：
 
-- 启动时自动查 GitHub 最新 release，有新版就变成蓝色的「更新到 vX.Y.Z」
-- 点它 → 确认 → 下载 → 静默安装 → 自动重新打开
+- 启动时自动后台静默检查 GitHub 最新 release，也可以随时手动点「检查 APP 更新」
+- 发现新版本时，按钮会自动切换为蓝色高亮的「升级到 vX.Y.Z」
+- 点击升级 → 确认 → 后台异步下载轻量热更新包（优先使用 Release 里的 `dsh-luncher-update-*.zip`，若未上传则自动回退到 GitHub tag 源码归档）
+- 自动校验 PowerShell 语法与 `ui.xaml` 合法性，仅替换程序白名单文件（绝不触碰 `data-dir.txt`、`settings.json`、`instances\`、`versions\`、`logs\`），失败自动回滚
+- 替换完成后自动重启启动器，重启即生效（若当时有运行中的 dsh 实例，会询问是否一并停止，或保留后台运行 / 延后重启）
 - 已是最新时点它，提示「已是最新版本」
 
-版本号来自安装目录的 `version.txt`，由 `build.ps1` 从 `.iss` 的 `#define AppVersion` 生成——改版本只改一处。
-
-更新时会把当前的 `/DIR` 和 `/DATADIR` 原样传给新安装包，所以装到 D 盘、数据在 `D:\...\data` 的配置不会被打乱。
+版本号来自安装目录的 `version.txt`，由 `build.ps1` 从 `.iss` 的 `#define AppVersion` 生成——改版本只改一处。`build.ps1` 会同时产出安装程序 `dsh-luncher-setup-<版本>.exe` 和轻量热更新包 `dsh-luncher-update-<版本>.zip`。
 
 ## 数据布局
 
@@ -118,11 +120,11 @@ logs\                 每次启动的 stdout / stderr 日志
 
 ```
 <数据目录>\
-├── settings.json              全局设置（主题、下载源）
+├── settings.json              全局设置（主题、下载源、默认 Node 路径）
 ├── versions\<版本>\           已下载的 dsh（多实例共享）
 ├── instances\
 │   └── <实例名>\
-│       ├── instance.json      版本、端口、工作目录
+│       ├── instance.json      版本、端口、工作目录、可选 Node 路径
 │       └── home\              DSH_HOME：settings.yaml、凭证、会话
 └── logs\
 ```
