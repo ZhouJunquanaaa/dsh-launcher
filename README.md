@@ -88,7 +88,7 @@ winget install Microsoft.PowerShell
 
 | 模式 | `DSH_HOME` | 工作区与会话 | 模型与凭证 | 插件与 `node_modules` |
 |---|---|---|---|---|
-| **桌面模型与工作区（插件独立·推荐）** | `instances\<名>\home` | `storages`/`sessions`/`attachments` 直连 `~/.dsh`（实时互通） | 每次启动自动同步桌面端全部模型配置与凭证 | **完全独立**（互不污染） |
+| **桌面模型与工作区（插件独立·推荐）** | `instances\<名>\home` | `storages`/`sessions`/`attachments` 直连 `~/.dsh`（实时互通） | 首次自动导入桌面端模型与凭证；之后可在实例内自由增删改（支持右键手动重新同步） | **完全独立**（互不污染） |
 | 独立配置 | `instances\<名>\home` | 自己一份 | 自己一份 | 自己一份 |
 | 共享工作区 | `instances\<名>\home` | 多实例共用启动器内 `shared-*` 目录 | 各自独立 | 各自独立 |
 | 完整桌面端配置 | `%USERPROFILE%\.dsh` | 与桌面端共用 | 与桌面端共用 | 与桌面端共用 |

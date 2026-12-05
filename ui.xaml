@@ -316,6 +316,7 @@
                 <MenuItem x:Name="menuEditPort" Header="修改端口…"/>
                 <MenuItem x:Name="menuNodeVersion" Header="Node 版本"/>
                 <MenuItem x:Name="menuMigratePlugins" Header="迁移插件到其他实例…"/>
+                <MenuItem x:Name="menuSyncDesktopModels" Header="从桌面端同步模型配置…"/>
                 <MenuItem Header="配置来源">
                   <MenuItem x:Name="menuModeHybrid" Header="桌面模型与工作区（插件独立·推荐）"/>
                   <MenuItem x:Name="menuModeOwn" Header="独立配置"/>

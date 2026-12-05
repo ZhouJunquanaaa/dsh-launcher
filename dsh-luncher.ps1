@@ -482,15 +482,31 @@ function Split-YamlTopLevelEntries ([string[]]$lines) {
     }
 }
 
-function Sync-DesktopModelConfig ([string]$homePath) {
+function Sync-DesktopModelConfig ([string]$homePath, [switch]$Force) {
     $desktopHome = Join-Path $env:USERPROFILE '.dsh'
-    if (-not (Test-Path $desktopHome)) { return }
+    if (-not (Test-Path $desktopHome)) { return $false }
 
-    # 1. 同步凭证与环境变量（保留最新 API Key / 账号凭证）
+    $marker = Join-Path $homePath '.models-seeded'
+    $profileWebDir = Join-Path $homePath 'profiles\web'
+    $instPatch = Join-Path $profileWebDir 'cordis.patch.yml'
+
+    if (-not $Force) {
+        # 已初始化过模型配置：绝不再覆盖用户在实例内修改/删除的模型配置
+        if (Test-Path $marker -PathType Leaf) { return $false }
+        if (Test-Path $instPatch -PathType Leaf) {
+            $existingRaw = Get-Content $instPatch -Raw -Encoding utf8 -ErrorAction SilentlyContinue
+            if ($existingRaw -and ($existingRaw -match '(?m)^- id:\s*[''"]?llm-')) {
+                Set-Content -Path $marker -Value (Get-Date -Format 'o') -Encoding utf8
+                return $false
+            }
+        }
+    }
+
+    # 1. 同步凭证与环境变量（非 Force 时仅在缺失时打底）
     foreach ($f in @('.credentials.yaml', '.env')) {
         $src = Join-Path $desktopHome $f
         $dst = Join-Path $homePath $f
-        if (Test-Path $src -PathType Leaf) {
+        if ((Test-Path $src -PathType Leaf) -and ($Force -or -not (Test-Path $dst -PathType Leaf))) {
             try { Copy-Item $src $dst -Force } catch { }
         }
     }
@@ -503,7 +519,8 @@ function Sync-DesktopModelConfig ([string]$homePath) {
     }
     if (-not (Test-Path $desktopPatch -PathType Leaf)) {
         Seed-SettingsFile $homePath
-        return
+        Set-Content -Path $marker -Value (Get-Date -Format 'o') -Encoding utf8
+        return $true
     }
 
     $srcParsed = Split-YamlTopLevelEntries (Get-Content $desktopPatch -Encoding utf8)
@@ -511,13 +528,12 @@ function Sync-DesktopModelConfig ([string]$homePath) {
     $modelEntries = @($srcParsed.Entries | Where-Object { $_.Id -and ($_.Id -match $modelPattern) })
     if ($modelEntries.Count -eq 0) {
         Seed-SettingsFile $homePath
-        return
+        Set-Content -Path $marker -Value (Get-Date -Format 'o') -Encoding utf8
+        return $true
     }
 
     $modelIds = @($modelEntries | ForEach-Object { $_.Id })
-    $profileWebDir = Join-Path $homePath 'profiles\web'
     if (-not (Test-Path $profileWebDir)) { New-Item -ItemType Directory -Path $profileWebDir -Force | Out-Null }
-    $instPatch = Join-Path $profileWebDir 'cordis.patch.yml'
 
     $keptHeader = @()
     $keptEntries = @()
@@ -540,15 +556,17 @@ function Sync-DesktopModelConfig ([string]$homePath) {
 
     $content = ($outLines.ToArray() -join "`n") + "`n"
     [System.IO.File]::WriteAllText($instPatch, $content, [System.Text.UTF8Encoding]::new($false))
+    Set-Content -Path $marker -Value (Get-Date -Format 'o') -Encoding utf8
 
     # 避免未导入的 settings.yaml 在启动时用较少的模型覆盖刚刚同步好的完整桌面模型配置
     $pendingSettings = Join-Path $homePath 'settings.yaml'
     if (Test-Path $pendingSettings -PathType Leaf) {
         Remove-Item $pendingSettings -Force -ErrorAction SilentlyContinue
     }
+    return $true
 }
 
-function Enable-HybridDesktopMode ([string]$homePath) {
+function Enable-HybridDesktopMode ([string]$homePath, [switch]$ForceSyncModels) {
     if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null }
     $desktopHome = Join-Path $env:USERPROFILE '.dsh'
     if (-not (Test-Path $desktopHome)) { New-Item -ItemType Directory -Path $desktopHome -Force | Out-Null }
@@ -558,7 +576,7 @@ function Enable-HybridDesktopMode ([string]$homePath) {
     Link-SharedDirectory (Join-Path $homePath 'sessions') (Join-Path $desktopHome 'sessions') $null
     Link-SharedDirectory (Join-Path $homePath 'attachments') (Join-Path $desktopHome 'attachments') $null
 
-    Sync-DesktopModelConfig $homePath
+    $null = Sync-DesktopModelConfig $homePath -Force:$ForceSyncModels
 }
 
 function Seed-SettingsFile ([string]$homePath) {
@@ -1639,7 +1657,7 @@ function Set-InstanceHomeMode ($inst, [string]$mode) {
     }
 
     $label = switch ($mode) {
-        'hybrid'     { '桌面模型与工作区（同步桌面端模型与凭证、实时互通桌面端工作区和会话，但插件完全独立）' }
+        'hybrid'     { '桌面模型与工作区（首次导入桌面端模型与凭证、实时互通桌面端工作区和会话；后续实例内自由修改模型，插件完全独立）' }
         'desktop'    { '完整桌面端（直接共用 ~/.dsh，含插件）' }
         'shared'     { '共享配置' }
         'workspaces' { '共享工作区（多实例共用启动器内工作区，与桌面端隔离）' }
@@ -3614,6 +3632,35 @@ $window.FindName('menuMigratePlugins').Add_Click({
         if ($choice) { Start-PluginMigration $choice }
     } catch {
         Show-Error 'menuMigratePlugins' $_
+    }
+})
+
+$window.FindName('menuSyncDesktopModels').Add_Click({
+    try {
+        $inst = Get-SelectedInstance
+        if (-not $inst) { return }
+        if ((Get-HomeMode $inst) -eq 'desktop') {
+            [System.Windows.MessageBox]::Show('该实例已直接使用完整桌面端配置（~/.dsh），无需手动同步。', '同步模型配置') | Out-Null
+            return
+        }
+        $ans = [System.Windows.MessageBox]::Show(
+            '从桌面端（~/.dsh）重新同步模型配置与凭证到实例「' + $inst.name + '」？' +
+            [Environment]::NewLine + [Environment]::NewLine +
+            '这会用桌面端最新的模型供应商配置覆盖该实例的模型设置，但会保留该实例已安装的插件和其他配置。',
+            '同步模型配置', 'YesNo', 'Question')
+        if ($ans -ne 'Yes') { return }
+
+        $homePath = Get-InstanceHome $inst
+        if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null }
+        $ok = Sync-DesktopModelConfig $homePath -Force
+        if ($ok) {
+            Append-Log ('已从桌面端同步模型配置与凭证到实例 ' + $inst.name + [Environment]::NewLine)
+            Prompt-RestartIfRunning $inst '模型配置'
+        } else {
+            [System.Windows.MessageBox]::Show('未找到桌面端配置目录 ~/.dsh。', '同步模型配置') | Out-Null
+        }
+    } catch {
+        Show-Error 'menuSyncDesktopModels' $_
     }
 })
 
