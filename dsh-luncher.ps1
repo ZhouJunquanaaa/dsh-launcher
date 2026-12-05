@@ -406,6 +406,15 @@ function Merge-WorkspaceFile ([string]$source, [string]$target) {
     }
 }
 
+function Unlink-DirectoryJunction ([string]$link) {
+    if (-not $link -or -not (Test-Path $link)) { return }
+    $item = Get-Item $link -Force -ErrorAction SilentlyContinue
+    if ($item -and $item.LinkType) {
+        # 只删除 junction 本身，绝不触碰目标目录内容
+        try { [System.IO.Directory]::Delete($link, $false) } catch { }
+    }
+}
+
 function Link-SharedDirectory ([string]$link, [string]$target, [string]$seedFrom) {
     if (-not (Test-Path $target)) { New-Item -ItemType Directory -Path $target -Force | Out-Null }
     if ((Test-Path $target) -and $seedFrom -and (Test-Path $seedFrom) -and
@@ -415,19 +424,140 @@ function Link-SharedDirectory ([string]$link, [string]$target, [string]$seedFrom
         }
     }
 
+    $normTarget = [System.IO.Path]::GetFullPath($target).TrimEnd('\').ToLowerInvariant()
     if (Test-Path $link) {
         $item = Get-Item $link -Force -ErrorAction SilentlyContinue
-        if ($item -and $item.LinkType) { return }
-        Get-ChildItem $link -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            $dest = Join-Path $target $_.Name
-            if (-not (Test-Path $dest)) { Copy-Item $_.FullName $dest -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($item -and $item.LinkType) {
+            $curTarget = ''
+            try {
+                $di = [System.IO.DirectoryInfo]::new($link)
+                $rt = $di.ResolveLinkTarget($true)
+                if ($rt) { $curTarget = [System.IO.Path]::GetFullPath($rt.FullName).TrimEnd('\').ToLowerInvariant() }
+            } catch { }
+            if ($curTarget -eq $normTarget) { return }
+            # 指向旧目标的 junction：安全解绑再重连到新目标，不删旧目标数据
+            Unlink-DirectoryJunction $link
+        } else {
+            Get-ChildItem $link -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                $dest = Join-Path $target $_.Name
+                if (-not (Test-Path $dest)) { Copy-Item $_.FullName $dest -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+            Remove-Item $link -Recurse -Force -ErrorAction SilentlyContinue
         }
-        Remove-Item $link -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     if (-not (Test-Path $link)) {
         New-Item -ItemType Junction -Path $link -Target $target -ErrorAction SilentlyContinue | Out-Null
     }
+}
+
+function Split-YamlTopLevelEntries ([string[]]$lines) {
+    $header = New-Object System.Collections.Generic.List[string]
+    $entries = New-Object System.Collections.Generic.List[object]
+    $curLines = $null
+    $curId = ''
+
+    foreach ($line in @($lines)) {
+        if ($line -match '^- ') {
+            if ($null -ne $curLines) {
+                $entries.Add([pscustomobject]@{ Id = $curId; Lines = $curLines.ToArray() })
+            }
+            $curLines = New-Object System.Collections.Generic.List[string]
+            $curLines.Add($line)
+            $curId = if ($line -match '^- id:\s*[''"]?([A-Za-z0-9_\-\/]+)[''"]?') { $Matches[1] } else { '' }
+        } elseif ($null -ne $curLines) {
+            $curLines.Add($line)
+        } else {
+            # 忽略空数组占位 []
+            if ($line.Trim() -ne '[]') { $header.Add($line) }
+        }
+    }
+    if ($null -ne $curLines) {
+        $entries.Add([pscustomobject]@{ Id = $curId; Lines = $curLines.ToArray() })
+    }
+    return [pscustomobject]@{
+        Header  = $header.ToArray()
+        Entries = $entries.ToArray()
+    }
+}
+
+function Sync-DesktopModelConfig ([string]$homePath) {
+    $desktopHome = Join-Path $env:USERPROFILE '.dsh'
+    if (-not (Test-Path $desktopHome)) { return }
+
+    # 1. 同步凭证与环境变量（保留最新 API Key / 账号凭证）
+    foreach ($f in @('.credentials.yaml', '.env')) {
+        $src = Join-Path $desktopHome $f
+        $dst = Join-Path $homePath $f
+        if (Test-Path $src -PathType Leaf) {
+            try { Copy-Item $src $dst -Force } catch { }
+        }
+    }
+
+    # 2. 从桌面端 cordis.patch.yml 同步所有模型供应商与默认模型配置，
+    #    同时完整保留实例自己的插件、insert 列表、语言、权限等条目
+    $desktopPatch = Join-Path $desktopHome 'profiles\desktop\cordis.patch.yml'
+    if (-not (Test-Path $desktopPatch -PathType Leaf)) {
+        $desktopPatch = Join-Path $desktopHome 'profiles\web\cordis.patch.yml'
+    }
+    if (-not (Test-Path $desktopPatch -PathType Leaf)) {
+        Seed-SettingsFile $homePath
+        return
+    }
+
+    $srcParsed = Split-YamlTopLevelEntries (Get-Content $desktopPatch -Encoding utf8)
+    $modelPattern = '^(llm-|agent-default-model$|subagent-model-selection-settings$)'
+    $modelEntries = @($srcParsed.Entries | Where-Object { $_.Id -and ($_.Id -match $modelPattern) })
+    if ($modelEntries.Count -eq 0) {
+        Seed-SettingsFile $homePath
+        return
+    }
+
+    $modelIds = @($modelEntries | ForEach-Object { $_.Id })
+    $profileWebDir = Join-Path $homePath 'profiles\web'
+    if (-not (Test-Path $profileWebDir)) { New-Item -ItemType Directory -Path $profileWebDir -Force | Out-Null }
+    $instPatch = Join-Path $profileWebDir 'cordis.patch.yml'
+
+    $keptHeader = @()
+    $keptEntries = @()
+    if (Test-Path $instPatch -PathType Leaf) {
+        $dstParsed = Split-YamlTopLevelEntries (Get-Content $instPatch -Encoding utf8)
+        $keptHeader = @($dstParsed.Header)
+        $keptEntries = @($dstParsed.Entries | Where-Object { -not ($_.Id -and ($modelIds -contains $_.Id)) })
+    } else {
+        $keptHeader = @($srcParsed.Header)
+    }
+
+    $outLines = New-Object System.Collections.Generic.List[string]
+    foreach ($h in $keptHeader) { $outLines.Add($h) }
+    foreach ($e in $keptEntries) {
+        foreach ($l in $e.Lines) { $outLines.Add($l) }
+    }
+    foreach ($m in $modelEntries) {
+        foreach ($l in $m.Lines) { $outLines.Add($l) }
+    }
+
+    $content = ($outLines.ToArray() -join "`n") + "`n"
+    [System.IO.File]::WriteAllText($instPatch, $content, [System.Text.UTF8Encoding]::new($false))
+
+    # 避免未导入的 settings.yaml 在启动时用较少的模型覆盖刚刚同步好的完整桌面模型配置
+    $pendingSettings = Join-Path $homePath 'settings.yaml'
+    if (Test-Path $pendingSettings -PathType Leaf) {
+        Remove-Item $pendingSettings -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Enable-HybridDesktopMode ([string]$homePath) {
+    if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null }
+    $desktopHome = Join-Path $env:USERPROFILE '.dsh'
+    if (-not (Test-Path $desktopHome)) { New-Item -ItemType Directory -Path $desktopHome -Force | Out-Null }
+
+    # 实时挂载桌面端的工作区、会话、附件目录；profiles（含插件和 node_modules）完全保留在实例自己的 home 下独立隔离
+    Link-SharedDirectory (Join-Path $homePath 'storages') (Join-Path $desktopHome 'storages') $null
+    Link-SharedDirectory (Join-Path $homePath 'sessions') (Join-Path $desktopHome 'sessions') $null
+    Link-SharedDirectory (Join-Path $homePath 'attachments') (Join-Path $desktopHome 'attachments') $null
+
+    Sync-DesktopModelConfig $homePath
 }
 
 function Seed-SettingsFile ([string]$homePath) {
@@ -452,10 +582,19 @@ function Enable-WorkspaceSharing ([string]$homePath) {
     }
 
     $link = Join-Path $homePath 'storages'
+    $normShared = [System.IO.Path]::GetFullPath($shared).TrimEnd('\').ToLowerInvariant()
     $alreadyLinked = $false
     if (Test-Path $link) {
         $item = Get-Item $link -Force -ErrorAction SilentlyContinue
-        if ($item -and $item.LinkType) { $alreadyLinked = $true }
+        if ($item -and $item.LinkType) {
+            $curTarget = ''
+            try {
+                $rt = ([System.IO.DirectoryInfo]::new($link)).ResolveLinkTarget($true)
+                if ($rt) { $curTarget = [System.IO.Path]::GetFullPath($rt.FullName).TrimEnd('\').ToLowerInvariant() }
+            } catch { }
+            if ($curTarget -eq $normShared) { $alreadyLinked = $true }
+            else { Unlink-DirectoryJunction $link }
+        }
     }
 
     if (-not $alreadyLinked) {
@@ -476,6 +615,7 @@ function Enable-WorkspaceSharing ([string]$homePath) {
 
     # 会话也共享，否则工作区里只有空壳、聊天记录看不到
     Link-SharedDirectory (Join-Path $homePath 'sessions') (Join-Path $script:DataRoot 'shared-sessions') (Join-Path $desktopHome 'sessions')
+    Unlink-DirectoryJunction (Join-Path $homePath 'attachments')
 }
 
 function Save-Instance ($inst) {
@@ -921,6 +1061,7 @@ function Set-InstanceNode ($inst, [string]$nodePath) {
     } else {
         Append-Log ('实例 ' + $inst.name + ' Node 改为跟随全局默认' + [Environment]::NewLine)
     }
+    Prompt-RestartIfRunning $inst 'Node 版本'
 }
 
 function New-ThemeDictionary ([string]$name) {
@@ -1467,27 +1608,47 @@ function Step-HotUpdate {
     }
 }
 
+function Prompt-RestartIfRunning ($inst, [string]$what) {
+    if (-not $inst -or -not $script:Running[$inst.name]) { return }
+    $ans = [System.Windows.MessageBox]::Show(
+        '实例「' + $inst.name + '」当前正在运行，新的' + $what + '需要重启实例才能生效。' +
+        [Environment]::NewLine + [Environment]::NewLine + '现在立即重启该实例吗？',
+        '重启实例', 'YesNo', 'Question')
+    if ($ans -ne 'Yes') {
+        Append-Log ('提示：实例 ' + $inst.name + ' 的新' + $what + '将在下次重启后生效。' + [Environment]::NewLine)
+        return
+    }
+    Stop-Instance $inst.name
+    Start-Sleep -Milliseconds 400
+    $fresh = Get-Instances | Where-Object { $_.name -eq $inst.name } | Select-Object -First 1
+    if ($fresh) {
+        try { Start-Instance $fresh } catch { Show-Error 'RestartInstance' $_ }
+    }
+}
+
 function Set-InstanceHomeMode ($inst, [string]$mode) {
     if ((Get-HomeMode $inst) -eq $mode) { return }
 
     $target = switch ($mode) {
         'desktop'    { Join-Path $env:USERPROFILE '.dsh' }
         'shared'     { Join-Path $script:DataRoot 'shared-home' }
+        'hybrid'     { Join-Path (Get-InstanceDir $inst.name) 'home' }
         'workspaces' { Join-Path (Get-InstanceDir $inst.name) 'home' }
         default      { Join-Path (Get-InstanceDir $inst.name) 'home' }
     }
 
     $label = switch ($mode) {
-        'desktop'    { '桌面端（~/.dsh）' }
+        'hybrid'     { '桌面模型与工作区（同步桌面端模型与凭证、实时互通桌面端工作区和会话，但插件完全独立）' }
+        'desktop'    { '完整桌面端（直接共用 ~/.dsh，含插件）' }
         'shared'     { '共享配置' }
-        'workspaces' { '共享工作区（storages 指到共享目录，其余配置独立）' }
-        default      { '独立配置' }
+        'workspaces' { '共享工作区（多实例共用启动器内工作区，与桌面端隔离）' }
+        default      { '独立配置（工作区、模型、插件全部独立）' }
     }
 
     $message = '把「' + $inst.name + '」的配置来源改成 ' + $label + '？' + [Environment]::NewLine + [Environment]::NewLine +
     'DSH_HOME：' + [Environment]::NewLine + $target +
     [Environment]::NewLine + [Environment]::NewLine +
-    '原来的目录会保留，不会删除。'
+    '原来的目录和桌面端数据都不会被删除。'
 
     $answer = [System.Windows.MessageBox]::Show($message, '配置来源', 'YesNo', 'Question')
     if ($answer -ne 'Yes') { return }
@@ -1496,13 +1657,25 @@ function Set-InstanceHomeMode ($inst, [string]$mode) {
     $inst | Add-Member -NotePropertyName shareHome -NotePropertyValue $false -Force
     Save-Instance $inst | Out-Null
 
-    if ($mode -eq 'workspaces') {
-        $homePath = Get-InstanceHome $inst
-        if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null }
-        Enable-WorkspaceSharing $homePath
+    $homePath = Get-InstanceHome $inst
+    switch ($mode) {
+        'hybrid' {
+            Enable-HybridDesktopMode $homePath
+        }
+        'workspaces' {
+            if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null }
+            Enable-WorkspaceSharing $homePath
+        }
+        'own' {
+            # 切回独立配置时，安全解绑指向桌面端或共享目录的 junction（不删目标数据）
+            Unlink-DirectoryJunction (Join-Path $homePath 'storages')
+            Unlink-DirectoryJunction (Join-Path $homePath 'sessions')
+            Unlink-DirectoryJunction (Join-Path $homePath 'attachments')
+        }
     }
     Refresh-InstanceList
     Append-Log ('实例 ' + $inst.name + ' 配置来源改为 ' + $mode + [Environment]::NewLine)
+    Prompt-RestartIfRunning $inst '配置来源'
 }
 
 function Show-InputDialog ([string]$title, [string]$label, [string]$default) {
@@ -1594,6 +1767,7 @@ function Edit-InstancePort ($inst) {
     Save-Instance $inst | Out-Null
     Refresh-InstanceList
     Append-Log ('实例 ' + $inst.name + ' 端口改为 ' + $port + [Environment]::NewLine)
+    Prompt-RestartIfRunning $inst '端口'
 }
 
 function Get-NpmPath {
@@ -1776,10 +1950,20 @@ function Start-Instance ($inst) {
     }
 
     $homePath = Get-InstanceHome $inst
-    if ((Get-HomeMode $inst) -ne 'desktop') { Seed-SettingsFile $homePath }
-    if ((Get-HomeMode $inst) -eq 'workspaces') {
-        if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null }
-        Enable-WorkspaceSharing $homePath
+    $homeMode = Get-HomeMode $inst
+    switch ($homeMode) {
+        'hybrid' {
+            Enable-HybridDesktopMode $homePath
+        }
+        'workspaces' {
+            if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null }
+            Seed-SettingsFile $homePath
+            Enable-WorkspaceSharing $homePath
+        }
+        'own' {
+            if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null }
+            Seed-SettingsFile $homePath
+        }
     }
 
     # 同一份 home 被两个进程同时写会互相抢存储，先提醒
@@ -1905,9 +2089,10 @@ function Refresh-InstanceList {
         }
         $verLabel = if ($inst.source) { '源码 ' + $inst.dshVersion } else { $inst.dshVersion }
         $modeLabel = switch (Get-HomeMode $inst) {
+            'hybrid'     { '桌面数据/独立插件' }
             'shared'     { '共享配置' }
             'workspaces' { '共享工作区' }
-            'desktop'    { '桌面端' }
+            'desktop'    { '完整桌面端' }
             default      { '独立配置' }
         }
         $homePath = Get-InstanceHome $inst
@@ -2458,14 +2643,14 @@ function Show-AddDialog ([string]$preselectVersion = '') {
     $grid.Children.Add($modeLabel) | Out-Null
 
     $cmbMode = [System.Windows.Controls.ComboBox]::new()
-    $cmbMode.ItemsSource = @('独立配置', '共享工作区', '桌面端配置')
+    $cmbMode.ItemsSource = @('桌面模型与工作区（插件独立·推荐）', '独立配置', '共享工作区', '完整桌面端配置')
     $cmbMode.SelectedIndex = 0
     $cmbMode.Margin = [System.Windows.Thickness]::new(0, 6, 0, 6)
     [System.Windows.Controls.Grid]::SetRow($cmbMode, 5); [System.Windows.Controls.Grid]::SetColumn($cmbMode, 1)
     $grid.Children.Add($cmbMode) | Out-Null
 
     $modeHint = [System.Windows.Controls.TextBlock]::new()
-    $modeHint.Text = '独立：全部自己一份；共享工作区：只共用工作区列表，配置各自独立；桌面端：整份配置都用 ~/.dsh'
+    $modeHint.Text = '桌面模型与工作区：同步桌面端全部模型与凭证、直连桌面端工作区/会话，但插件完全独立；独立：全部自己一份；共享工作区：启动器内共用工作区；完整桌面端：整份直接用 ~/.dsh'
     $modeHint.TextWrapping = 'Wrap'
     $modeHint.FontSize = 11
     $modeHint.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
@@ -2516,7 +2701,7 @@ function Show-AddDialog ([string]$preselectVersion = '') {
             Port      = $port
             Cwd       = $script:DlgCwd.Text.Trim()
             NodePath  = $(if ($pickedNode -and $pickedNode.Path) { [string]$pickedNode.Path } else { '' })
-            HomeMode  = @('own', 'workspaces', 'desktop')[[Math]::Max(0, $script:DlgMode.SelectedIndex)]
+            HomeMode  = @('hybrid', 'own', 'workspaces', 'desktop')[[Math]::Max(0, $script:DlgMode.SelectedIndex)]
         }
         $script:DlgWindow.Close()
     })
@@ -2822,7 +3007,14 @@ $window.FindName('btnAdd').Add_Click({
         homeMode   = $result.HomeMode
     })
     $homePath = Join-Path $created 'home'
-    if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null; Seed-Home $homePath }
+    if ($result.HomeMode -eq 'hybrid') {
+        Enable-HybridDesktopMode $homePath
+    } elseif ($result.HomeMode -eq 'workspaces') {
+        if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null; Seed-Home $homePath }
+        Enable-WorkspaceSharing $homePath
+    } elseif ($result.HomeMode -ne 'desktop') {
+        if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null; Seed-Home $homePath }
+    }
     Refresh-InstanceList
 })
 
@@ -2870,11 +3062,13 @@ $window.FindName('menuEditPort').Add_Click({
 })
 
 foreach ($pair in @(
+    @{ Name = 'menuModeHybrid'; Mode = 'hybrid' },
     @{ Name = 'menuModeOwn'; Mode = 'own' },
     @{ Name = 'menuModeWorkspaces'; Mode = 'workspaces' },
     @{ Name = 'menuModeDesktop'; Mode = 'desktop' }
 )) {
     $item = $window.FindName($pair.Name)
+    $item.IsCheckable = $true
     $mode = $pair.Mode
     $item.Add_Click({
         try {
@@ -2905,6 +3099,17 @@ $window.FindName('ctxInstances').Add_Opened({
         $menu.Items.Clear()
         if (-not $inst) { $menu.IsEnabled = $false; return }
         $menu.IsEnabled = $true
+
+        $curMode = Get-HomeMode $inst
+        foreach ($pair in @(
+            @{ Name = 'menuModeHybrid'; Mode = 'hybrid' },
+            @{ Name = 'menuModeOwn'; Mode = 'own' },
+            @{ Name = 'menuModeWorkspaces'; Mode = 'workspaces' },
+            @{ Name = 'menuModeDesktop'; Mode = 'desktop' }
+        )) {
+            $miMode = $window.FindName($pair.Name)
+            if ($miMode) { $miMode.IsChecked = ($curMode -eq $pair.Mode) }
+        }
 
         $instNodePath = if ($inst.PSObject.Properties['nodePath'] -and $inst.nodePath) { (Resolve-RealFilePath ([string]$inst.nodePath)).ToLowerInvariant() } else { '' }
         $def = Get-DefaultNodeEntry
@@ -3018,7 +3223,14 @@ $window.FindName('btnCreateFromVersion').Add_Click({
             homeMode   = $result.HomeMode
         })
         $homePath = Join-Path $created 'home'
-        if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null; Seed-Home $homePath }
+        if ($result.HomeMode -eq 'hybrid') {
+            Enable-HybridDesktopMode $homePath
+        } elseif ($result.HomeMode -eq 'workspaces') {
+            if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null; Seed-Home $homePath }
+            Enable-WorkspaceSharing $homePath
+        } elseif ($result.HomeMode -ne 'desktop') {
+            if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null; Seed-Home $homePath }
+        }
         Refresh-InstanceList
         Refresh-VersionList
         Switch-Page 'instances'
