@@ -88,6 +88,7 @@ logs\                 每次启动的 stdout / stderr 日志
 | 打开网页 | 重新打开该实例的 URL（含 token） |
 | 新增实例 | 从已安装版本里挑一个，指定端口和工作目录 |
 | 添加源码 | 选 deepseek-harness 目录，以 tsx 直跑源码 |
+| 迁移插件 | 将一个实例（或桌面端）已安装的插件勾选迁移到另一个版本实例，支持自动匹配目标 dsh 版本并保留目标模型配置 |
 | 删除 | 只删配置，保留 home 目录 |
 | 导入本机 | 扫描 nvm 安装的 dsh，生成实例 |
 | 检查 dsh 更新 | 查 registry 的 dist-tags（latest / next / alpha），右侧可一键装到 `versions\` |

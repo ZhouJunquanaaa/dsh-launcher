@@ -275,6 +275,7 @@
             <StackPanel Grid.Column="2" Orientation="Horizontal">
               <Button x:Name="btnAdd" Content="+ 新增实例"/>
               <Button x:Name="btnAddSource" Content="添加源码"/>
+              <Button x:Name="btnMigratePlugins" Content="迁移插件"/>
               <Button x:Name="btnEditPort" Content="改端口"/>
               <Button x:Name="btnImport" Content="导入本机"/>
               <Button x:Name="btnRemove" Content="删除" Margin="0"/>
@@ -314,6 +315,7 @@
               <ContextMenu x:Name="ctxInstances">
                 <MenuItem x:Name="menuEditPort" Header="修改端口…"/>
                 <MenuItem x:Name="menuNodeVersion" Header="Node 版本"/>
+                <MenuItem x:Name="menuMigratePlugins" Header="迁移插件到其他实例…"/>
                 <MenuItem Header="配置来源">
                   <MenuItem x:Name="menuModeHybrid" Header="桌面模型与工作区（插件独立·推荐）"/>
                   <MenuItem x:Name="menuModeOwn" Header="独立配置"/>

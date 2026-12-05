@@ -254,6 +254,7 @@ $script:AppUpdateCheck = $null
 $script:PendingRestartVersion = $null
 $script:SkipClosePrompt = $false
 $script:BgDeletes    = New-Object System.Collections.Generic.List[object]
+$script:PluginMigration = $null
 
 foreach ($d in @($script:VersionsRoot, $script:InstancesRoot, $script:LogsRoot)) {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
@@ -2204,6 +2205,561 @@ function Install-Version ([string]$version) {
     $script:BtnInstall.IsEnabled = $false
 }
 
+# ------------------------------------------------------------------ 插件迁移
+
+function Get-InstalledPlugins ([string]$homePath) {
+    if (-not $homePath) { return @() }
+    $pkgFile = Join-Path $homePath 'profiles\web\package.json'
+    if (-not (Test-Path $pkgFile -PathType Leaf)) { return @() }
+    try {
+        $pkg = Get-Content $pkgFile -Raw -Encoding utf8 | ConvertFrom-Json
+    } catch { return @() }
+
+    $bundles = @()
+    if ($pkg.PSObject.Properties['dsh'] -and $pkg.dsh -and
+        $pkg.dsh.PSObject.Properties['profile'] -and $pkg.dsh.profile -and
+        $pkg.dsh.profile.PSObject.Properties['bundles']) {
+        $bundles = @($pkg.dsh.profile.bundles)
+    }
+
+    $list = @()
+    if ($pkg.PSObject.Properties['dependencies'] -and $pkg.dependencies) {
+        foreach ($prop in @($pkg.dependencies.PSObject.Properties | Sort-Object Name)) {
+            $list += [pscustomobject]@{
+                Name      = [string]$prop.Name
+                Spec      = [string]$prop.Value
+                InBundles = ($bundles -contains [string]$prop.Name)
+            }
+        }
+    }
+    return $list
+}
+
+function Resolve-PluginTargetSpec ([string]$pkgName, [string]$sourceSpec, [string]$targetDshVersion, [bool]$matchTargetVersion) {
+    if ($sourceSpec -match '^(link:|file:|workspace:|git\+|https?://)') {
+        return $sourceSpec
+    }
+    if (-not $matchTargetVersion) {
+        return ($pkgName + '@' + $sourceSpec)
+    }
+    if ($pkgName -like '@deepseek-ai/dsh-*' -and $targetDshVersion -and $targetDshVersion -ne 'source') {
+        try {
+            $base = (Get-RegistryUrl).TrimEnd('/')
+            $encoded = [uri]::EscapeDataString($pkgName)
+            $meta = Invoke-RestMethod ($base + '/' + $encoded) -TimeoutSec 8
+            if ($meta -and $meta.versions) {
+                if ($meta.versions.PSObject.Properties[$targetDshVersion]) {
+                    return ($pkgName + '@' + $targetDshVersion)
+                }
+                if ($sourceSpec -and $meta.versions.PSObject.Properties[$sourceSpec]) {
+                    return ($pkgName + '@' + $sourceSpec)
+                }
+            }
+            if ($meta -and $meta.'dist-tags' -and $meta.'dist-tags'.latest) {
+                return ($pkgName + '@' + $meta.'dist-tags'.latest)
+            }
+        } catch { }
+    }
+    return ($pkgName + '@' + $sourceSpec)
+}
+
+function Merge-MigratedPluginsConfig ([string]$sourceHome, [string]$targetHome, [string[]]$pluginNames, [bool]$syncPatchConfig) {
+    # 1. 确保已迁移的插件包被加入目标 package.json 的 dsh.profile.bundles
+    $srcPkgFile = Join-Path $sourceHome 'profiles\web\package.json'
+    $dstPkgFile = Join-Path $targetHome 'profiles\web\package.json'
+    if (Test-Path $dstPkgFile -PathType Leaf) {
+        try {
+            $srcBundles = @()
+            if (Test-Path $srcPkgFile -PathType Leaf) {
+                $srcPkg = Get-Content $srcPkgFile -Raw -Encoding utf8 | ConvertFrom-Json
+                if ($srcPkg.dsh -and $srcPkg.dsh.profile -and $srcPkg.dsh.profile.bundles) {
+                    $srcBundles = @($srcPkg.dsh.profile.bundles)
+                }
+            }
+
+            $dstPkg = Get-Content $dstPkgFile -Raw -Encoding utf8 | ConvertFrom-Json
+            if (-not $dstPkg.PSObject.Properties['dsh'] -or -not $dstPkg.dsh) {
+                $dstPkg | Add-Member -NotePropertyName dsh -NotePropertyValue ([pscustomobject]@{}) -Force
+            }
+            if (-not $dstPkg.dsh.PSObject.Properties['profile'] -or -not $dstPkg.dsh.profile) {
+                $dstPkg.dsh | Add-Member -NotePropertyName profile -NotePropertyValue ([pscustomobject]@{}) -Force
+            }
+            $curBundles = if ($dstPkg.dsh.profile.PSObject.Properties['bundles'] -and $dstPkg.dsh.profile.bundles) {
+                @($dstPkg.dsh.profile.bundles)
+            } else {
+                @('@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app')
+            }
+
+            $changed = $false
+            foreach ($name in @($pluginNames)) {
+                $shouldEnable = ($srcBundles.Count -eq 0) -or ($srcBundles -contains $name)
+                if ($shouldEnable -and ($curBundles -notcontains $name)) {
+                    $curBundles += $name
+                    $changed = $true
+                }
+            }
+            if ($changed) {
+                $dstPkg.dsh.profile | Add-Member -NotePropertyName bundles -NotePropertyValue $curBundles -Force
+                $jsonOut = ($dstPkg | ConvertTo-Json -Depth 15) + "`n"
+                [System.IO.File]::WriteAllText($dstPkgFile, $jsonOut, [System.Text.UTF8Encoding]::new($false))
+            }
+        } catch { }
+    }
+
+    # 2. 合并自定义插件配置条目（保留目标实例自身的模型、语言、权限和基础 UI 配置不变）
+    if (-not $syncPatchConfig) { return }
+    $srcPatch = Join-Path $sourceHome 'profiles\web\cordis.patch.yml'
+    if (-not (Test-Path $srcPatch -PathType Leaf)) { return }
+
+    $skipPattern = '^(llm-|agent-default-model$|subagent-model-selection-settings$|locale$|ui-theme$|ui-chat$|ui-settings|permission$|agent-preset-registry$)'
+    $srcParsed = Split-YamlTopLevelEntries (Get-Content $srcPatch -Encoding utf8)
+    $customEntries = @($srcParsed.Entries | Where-Object { -not ($_.Id -and ($_.Id -match $skipPattern)) })
+    if ($customEntries.Count -eq 0) { return }
+
+    $dstPatch = Join-Path $targetHome 'profiles\web\cordis.patch.yml'
+    $dstDir = Split-Path $dstPatch -Parent
+    if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
+
+    $dstHeader = @()
+    $dstEntries = @()
+    if (Test-Path $dstPatch -PathType Leaf) {
+        $dstParsed = Split-YamlTopLevelEntries (Get-Content $dstPatch -Encoding utf8)
+        $dstHeader = @($dstParsed.Header)
+        $dstEntries = @($dstParsed.Entries)
+    } else {
+        $dstHeader = @($srcParsed.Header)
+    }
+
+    $existingIds = @($dstEntries | Where-Object { $_.Id } | ForEach-Object { $_.Id })
+    $existingText = @($dstEntries | ForEach-Object { ($_.Lines -join "`n").Trim() })
+
+    $added = @()
+    foreach ($e in $customEntries) {
+        if ($e.Id -and ($existingIds -contains $e.Id)) { continue }
+        $raw = ($e.Lines -join "`n").Trim()
+        if ($existingText -contains $raw) { continue }
+        $added += $e
+    }
+    if ($added.Count -eq 0) { return }
+
+    $outLines = New-Object System.Collections.Generic.List[string]
+    foreach ($h in $dstHeader) { $outLines.Add($h) }
+    foreach ($e in $dstEntries) { foreach ($l in $e.Lines) { $outLines.Add($l) } }
+    foreach ($e in $added) { foreach ($l in $e.Lines) { $outLines.Add($l) } }
+    $content = ($outLines.ToArray() -join "`n") + "`n"
+    [System.IO.File]::WriteAllText($dstPatch, $content, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
+    $instances = @(Get-Instances)
+    $desktopHome = Join-Path $env:USERPROFILE '.dsh'
+    $desktopPlugins = @(Get-InstalledPlugins $desktopHome)
+
+    $sources = @()
+    foreach ($inst in $instances) {
+        $hp = Get-InstanceHome $inst
+        $pl = @(Get-InstalledPlugins $hp)
+        $sources += [pscustomobject]@{
+            Key      = $inst.name
+            Label    = ($inst.name + '  (' + $inst.dshVersion + ' · ' + $pl.Count + ' 个插件)')
+            HomePath = $hp
+            Version  = $inst.dshVersion
+            Plugins  = $pl
+            Instance = $inst
+        }
+    }
+    if ($desktopPlugins.Count -gt 0) {
+        $sources += [pscustomobject]@{
+            Key      = '__desktop__'
+            Label    = ('桌面端 ~/.dsh  (' + $desktopPlugins.Count + ' 个插件)')
+            HomePath = $desktopHome
+            Version  = ''
+            Plugins  = $desktopPlugins
+            Instance = $null
+        }
+    }
+
+    $targets = @()
+    foreach ($inst in $instances) {
+        $hp = Get-InstanceHome $inst
+        $pl = @(Get-InstalledPlugins $hp)
+        $targets += [pscustomobject]@{
+            Key      = $inst.name
+            Label    = ($inst.name + '  (dsh ' + $inst.dshVersion + ' · 已装 ' + $pl.Count + ' 个)')
+            HomePath = $hp
+            Version  = $inst.dshVersion
+            Plugins  = $pl
+            Instance = $inst
+        }
+    }
+
+    if ($targets.Count -eq 0 -or $sources.Count -lt 2) {
+        [System.Windows.MessageBox]::Show('至少需要 2 个实例（或桌面端已有插件且至少有 1 个目标实例）才能执行插件迁移。', '迁移插件') | Out-Null
+        return $null
+    }
+
+    $dlg = [System.Windows.Window]::new()
+    $dlg.Title = '迁移已安装插件'
+    $dlg.Width = 580
+    $dlg.SizeToContent = 'Height'
+    $dlg.ResizeMode = 'NoResize'
+    $dlg.WindowStartupLocation = 'CenterOwner'
+    $dlg.Resources.MergedDictionaries.Add((New-ThemeDictionary $script:Theme))
+    $dlg.SetResourceReference([System.Windows.Window]::BackgroundProperty, 'WindowBrush')
+    $dlg.SetResourceReference([System.Windows.Window]::ForegroundProperty, 'TextBrush')
+    $dlg.FontFamily = [System.Windows.Media.FontFamily]::new('Microsoft YaHei UI')
+
+    $root = [System.Windows.Controls.StackPanel]::new()
+    $root.Margin = [System.Windows.Thickness]::new(18)
+
+    $heading = [System.Windows.Controls.TextBlock]::new()
+    $heading.Text = '将源实例已安装的插件迁移到新版本实例'
+    $heading.FontSize = 15
+    $heading.FontWeight = 'SemiBold'
+    $heading.Margin = [System.Windows.Thickness]::new(0, 0, 0, 12)
+    $root.Children.Add($heading) | Out-Null
+
+    # 源 & 目标选择网格
+    $form = [System.Windows.Controls.Grid]::new()
+    foreach ($r in 0..2) {
+        $rd = [System.Windows.Controls.RowDefinition]::new()
+        $rd.Height = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Auto)
+        $form.RowDefinitions.Add($rd)
+    }
+    $c0 = [System.Windows.Controls.ColumnDefinition]::new(); $c0.Width = [System.Windows.GridLength]::new(86)
+    $c1 = [System.Windows.Controls.ColumnDefinition]::new()
+    $form.ColumnDefinitions.Add($c0); $form.ColumnDefinitions.Add($c1)
+
+    $formLabels = @('源实例', '目标实例', '版本策略')
+    for ($i = 0; $i -lt 3; $i++) {
+        $lb = [System.Windows.Controls.TextBlock]::new()
+        $lb.Text = $formLabels[$i]
+        $lb.VerticalAlignment = 'Center'
+        $lb.Margin = [System.Windows.Thickness]::new(0, 5, 8, 5)
+        [System.Windows.Controls.Grid]::SetRow($lb, $i); [System.Windows.Controls.Grid]::SetColumn($lb, 0)
+        $form.Children.Add($lb) | Out-Null
+    }
+
+    $cmbSrc = [System.Windows.Controls.ComboBox]::new()
+    $cmbSrc.ItemsSource = $sources
+    $cmbSrc.DisplayMemberPath = 'Label'
+    $cmbSrc.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
+    [System.Windows.Controls.Grid]::SetRow($cmbSrc, 0); [System.Windows.Controls.Grid]::SetColumn($cmbSrc, 1)
+    $form.Children.Add($cmbSrc) | Out-Null
+
+    $cmbDst = [System.Windows.Controls.ComboBox]::new()
+    $cmbDst.ItemsSource = $targets
+    $cmbDst.DisplayMemberPath = 'Label'
+    $cmbDst.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
+    [System.Windows.Controls.Grid]::SetRow($cmbDst, 1); [System.Windows.Controls.Grid]::SetColumn($cmbDst, 1)
+    $form.Children.Add($cmbDst) | Out-Null
+
+    $cmbStrategy = [System.Windows.Controls.ComboBox]::new()
+    $cmbStrategy.ItemsSource = @(
+        '自动匹配目标 dsh 版本（找不到对应版时回退源版本·推荐）',
+        '严格按源实例原版本号安装'
+    )
+    $cmbStrategy.SelectedIndex = 0
+    $cmbStrategy.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
+    [System.Windows.Controls.Grid]::SetRow($cmbStrategy, 2); [System.Windows.Controls.Grid]::SetColumn($cmbStrategy, 1)
+    $form.Children.Add($cmbStrategy) | Out-Null
+
+    $root.Children.Add($form) | Out-Null
+
+    # 插件清单标题栏
+    $listHeader = [System.Windows.Controls.Grid]::new()
+    $listHeader.Margin = [System.Windows.Thickness]::new(0, 12, 0, 6)
+    $lh0 = [System.Windows.Controls.ColumnDefinition]::new()
+    $lh1 = [System.Windows.Controls.ColumnDefinition]::new(); $lh1.Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Auto)
+    $listHeader.ColumnDefinitions.Add($lh0); $listHeader.ColumnDefinitions.Add($lh1)
+
+    $lblList = [System.Windows.Controls.TextBlock]::new()
+    $lblList.Text = '选择要迁移的插件：'
+    $lblList.FontWeight = 'SemiBold'
+    $lblList.VerticalAlignment = 'Center'
+    [System.Windows.Controls.Grid]::SetColumn($lblList, 0)
+    $listHeader.Children.Add($lblList) | Out-Null
+
+    $btnToggleAll = [System.Windows.Controls.Button]::new()
+    $btnToggleAll.Content = '全选 / 反选'
+    $btnToggleAll.Style = $script:Window.FindResource('LinkButton')
+    [System.Windows.Controls.Grid]::SetColumn($btnToggleAll, 1)
+    $listHeader.Children.Add($btnToggleAll) | Out-Null
+    $root.Children.Add($listHeader) | Out-Null
+
+    # 插件复选框列表
+    $listBorder = [System.Windows.Controls.Border]::new()
+    $listBorder.BorderThickness = [System.Windows.Thickness]::new(1)
+    $listBorder.CornerRadius = [System.Windows.CornerRadius]::new(8)
+    $listBorder.Padding = [System.Windows.Thickness]::new(10, 8, 10, 8)
+    $listBorder.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'SubtlePanelBrush')
+    $listBorder.SetResourceReference([System.Windows.Controls.Border]::BorderBrushProperty, 'BorderBrush')
+
+    $scroll = [System.Windows.Controls.ScrollViewer]::new()
+    $scroll.MaxHeight = 190
+    $scroll.VerticalScrollBarVisibility = 'Auto'
+    $pluginStack = [System.Windows.Controls.StackPanel]::new()
+    $scroll.Content = $pluginStack
+    $listBorder.Child = $scroll
+    $root.Children.Add($listBorder) | Out-Null
+
+    # 是否迁移自定义插件配置
+    $chkSyncPatch = [System.Windows.Controls.CheckBox]::new()
+    $chkSyncPatch.IsChecked = $true
+    $chkSyncPatch.Margin = [System.Windows.Thickness]::new(0, 12, 0, 4)
+    $chkPatchText = [System.Windows.Controls.TextBlock]::new()
+    $chkPatchText.Text = '同时迁移自定义插件配置条目（cordis.patch.yml 中的非模型插件配置，不影响目标模型与工作区）'
+    $chkPatchText.TextWrapping = 'Wrap'
+    $chkSyncPatch.Content = $chkPatchText
+    $root.Children.Add($chkSyncPatch) | Out-Null
+
+    $hintText = [System.Windows.Controls.TextBlock]::new()
+    $hintText.Text = '迁移会在后台调用目标版本的 dsh plugin add 命令，并使用当前设置的 npm 下载源，全程不阻塞界面。'
+    $hintText.TextWrapping = 'Wrap'
+    $hintText.FontSize = 11
+    $hintText.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
+    $hintText.Margin = [System.Windows.Thickness]::new(0, 4, 0, 12)
+    $root.Children.Add($hintText) | Out-Null
+
+    $btnRow = [System.Windows.Controls.StackPanel]::new()
+    $btnRow.Orientation = 'Horizontal'
+    $btnRow.HorizontalAlignment = 'Right'
+
+    $btnOk = [System.Windows.Controls.Button]::new()
+    $btnOk.Content = '开始迁移'
+    $btnOk.Style = $script:Window.FindResource('PrimaryButton')
+    $btnOk.Width = 100
+    $btnOk.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
+    $btnOk.IsDefault = $true
+
+    $btnCancel = [System.Windows.Controls.Button]::new()
+    $btnCancel.Content = '取消'
+    $btnCancel.Width = 90
+    $btnCancel.IsCancel = $true
+    $btnCancel.Style = $script:Window.FindResource('SecondaryButton')
+
+    $btnRow.Children.Add($btnOk) | Out-Null
+    $btnRow.Children.Add($btnCancel) | Out-Null
+    $root.Children.Add($btnRow) | Out-Null
+
+    $dlg.Content = $root
+
+    $dlgState = @{
+        Result     = $null
+        CheckBoxes = @()
+    }
+
+    $refreshChecks = {
+        $pluginStack.Children.Clear()
+        $dlgState.CheckBoxes = @()
+        $src = $cmbSrc.SelectedItem
+        $dst = $cmbDst.SelectedItem
+        if (-not $src -or $src.Plugins.Count -eq 0) {
+            $empty = [System.Windows.Controls.TextBlock]::new()
+            $empty.Text = '该源实例尚未安装外部插件。'
+            $empty.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
+            $empty.Margin = [System.Windows.Thickness]::new(2, 4, 2, 4)
+            $pluginStack.Children.Add($empty) | Out-Null
+            return
+        }
+        $dstNames = if ($dst) { @($dst.Plugins | ForEach-Object { $_.Name }) } else { @() }
+        $boxes = @()
+        foreach ($pl in $src.Plugins) {
+            $already = ($dstNames -contains $pl.Name)
+            $cb = [System.Windows.Controls.CheckBox]::new()
+            $cb.IsChecked = (-not $already)
+            $cb.Margin = [System.Windows.Thickness]::new(2, 4, 2, 4)
+            $cb.Tag = $pl
+            $tb = [System.Windows.Controls.TextBlock]::new()
+            $suffix = if ($already) { '   [目标已安装]' } else { '' }
+            $tb.Text = $pl.Name + '  (' + $pl.Spec + ')' + $suffix
+            $tb.TextWrapping = 'Wrap'
+            $cb.Content = $tb
+            $pluginStack.Children.Add($cb) | Out-Null
+            $boxes += $cb
+        }
+        $dlgState.CheckBoxes = $boxes
+    }.GetNewClosure()
+
+    # 默认选中源：优先 preselectSourceName，否则第一个有插件的源
+    $srcIndex = 0
+    if ($preselectSourceName) {
+        for ($i = 0; $i -lt $sources.Count; $i++) {
+            if ($sources[$i].Key -eq $preselectSourceName) { $srcIndex = $i; break }
+        }
+    } else {
+        for ($i = 0; $i -lt $sources.Count; $i++) {
+            if ($sources[$i].Plugins.Count -gt 0) { $srcIndex = $i; break }
+        }
+    }
+    $cmbSrc.SelectedIndex = $srcIndex
+
+    # 默认选中目标：优先与源不同的第一个实例
+    $dstIndex = 0
+    for ($i = 0; $i -lt $targets.Count; $i++) {
+        if ($targets[$i].Key -ne $sources[$srcIndex].Key) { $dstIndex = $i; break }
+    }
+    $cmbDst.SelectedIndex = $dstIndex
+
+    & $refreshChecks
+
+    $cmbSrc.Add_SelectionChanged({ & $refreshChecks }.GetNewClosure())
+    $cmbDst.Add_SelectionChanged({ & $refreshChecks }.GetNewClosure())
+
+    $btnToggleAll.Add_Click({
+        if ($dlgState.CheckBoxes.Count -eq 0) { return }
+        $allChecked = $true
+        foreach ($cb in $dlgState.CheckBoxes) { if (-not $cb.IsChecked) { $allChecked = $false; break } }
+        foreach ($cb in $dlgState.CheckBoxes) { $cb.IsChecked = (-not $allChecked) }
+    }.GetNewClosure())
+
+    $btnOk.Add_Click({
+        $src = $cmbSrc.SelectedItem
+        $dst = $cmbDst.SelectedItem
+        if (-not $src -or -not $dst) { return }
+        if ($src.HomePath.TrimEnd('\').Equals($dst.HomePath.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+            [System.Windows.MessageBox]::Show('源实例和目标实例使用同一个 DSH_HOME，无需迁移。', '迁移插件') | Out-Null
+            return
+        }
+        $picked = @()
+        foreach ($cb in $dlgState.CheckBoxes) {
+            if ($cb.IsChecked) { $picked += $cb.Tag }
+        }
+        if ($picked.Count -eq 0) {
+            [System.Windows.MessageBox]::Show('请至少勾选一个要迁移的插件。', '迁移插件') | Out-Null
+            return
+        }
+        $dlgState.Result = [pscustomobject]@{
+            Source             = $src
+            Target             = $dst
+            Plugins            = $picked
+            MatchTargetVersion = ($cmbStrategy.SelectedIndex -eq 0)
+            SyncPatchConfig    = [bool]$chkSyncPatch.IsChecked
+        }
+        $dlg.Close()
+    }.GetNewClosure())
+
+    $dlg.ShowDialog() | Out-Null
+    return $dlgState.Result
+}
+
+function Start-PluginMigration ($choice) {
+    if ($script:PluginMigration) {
+        [System.Windows.MessageBox]::Show('已有插件迁移任务正在进行，请等待完成。', '提示') | Out-Null
+        return
+    }
+
+    $src = $choice.Source
+    $dst = $choice.Target
+    $inst = $dst.Instance
+    $targetHome = $dst.HomePath
+
+    # 校验目标实例入口文件存在
+    $sourceDir = $inst.source
+    $bin = $null
+    $entry = $null
+    if ($sourceDir) {
+        $entry = Join-Path $sourceDir 'apps\cli\src\bin.ts'
+        if (-not (Test-Path $entry)) {
+            [System.Windows.MessageBox]::Show('目标源码实例缺少 apps\cli\src\bin.ts。', '迁移插件') | Out-Null
+            return
+        }
+    } else {
+        $bin = Get-InstanceBin $inst
+        if (-not $bin) {
+            [System.Windows.MessageBox]::Show('目标实例的 dsh 版本（' + $inst.dshVersion + '）尚未安装完整。', '迁移插件') | Out-Null
+            return
+        }
+    }
+
+    # 确保目标 home 目录按其模式准备就绪
+    $homeMode = Get-HomeMode $inst
+    if (-not (Test-Path $targetHome)) { New-Item -ItemType Directory -Path $targetHome -Force | Out-Null }
+    switch ($homeMode) {
+        'hybrid'     { Enable-HybridDesktopMode $targetHome }
+        'workspaces' { Seed-SettingsFile $targetHome; Enable-WorkspaceSharing $targetHome }
+        'own'        { Seed-SettingsFile $targetHome }
+    }
+
+    $node = Get-NodePath $inst
+    $registry = Get-RegistryUrl
+    $specs = @()
+    $pluginNames = @()
+
+    Append-Log ([Environment]::NewLine + '开始迁移插件：' + $src.Key + ' -> ' + $inst.name + ' (dsh ' + $inst.dshVersion + ')' + [Environment]::NewLine)
+    foreach ($pl in @($choice.Plugins)) {
+        $resolved = Resolve-PluginTargetSpec $pl.Name $pl.Spec $inst.dshVersion $choice.MatchTargetVersion
+        $specs += $resolved
+        $pluginNames += $pl.Name
+        Append-Log ('  • ' + $resolved + [Environment]::NewLine)
+    }
+
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $base = Join-Path $script:LogsRoot ('migrate-plugins-' + $inst.name + '-' + $stamp)
+    $outLog = $base + '.out.log'
+    $errLog = $base + '.err.log'
+
+    if ($sourceDir) {
+        $argList = @('--import', 'tsx/esm', $entry, 'plugin', '--profile', 'web', 'add', '--registry', $registry) + $specs
+        $workDir = $sourceDir
+    } else {
+        $argList = @($bin, 'plugin', '--profile', 'web', 'add', '--registry', $registry) + $specs
+        $workDir = $targetHome
+    }
+
+    $nodeDir = Split-Path $node -Parent
+    $childPath = if ($env:PATH) { $nodeDir + ';' + $env:PATH } else { $nodeDir }
+    $proc = Start-Process -FilePath $node -ArgumentList $argList -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru -Environment @{
+        DSH_HOME            = $targetHome
+        PATH                = $childPath
+        npm_config_registry = $registry
+    } -WorkingDirectory $workDir
+
+    $script:PluginMigration = @{
+        Process         = $proc
+        SourceHome      = $src.HomePath
+        TargetHome      = $targetHome
+        TargetInstance  = $inst
+        PluginNames     = $pluginNames
+        SyncPatchConfig = $choice.SyncPatchConfig
+        StartedAt       = (Get-Date)
+        OutLog          = $outLog
+    }
+    $script:Tail = @(
+        @{ Path = $outLog; Pos = 0 },
+        @{ Path = $errLog; Pos = 0 }
+    )
+    $script:TxtLogPath.Text = $outLog
+    if ($script:TxtInstallState -and -not $script:Install) {
+        $script:TxtInstallState.Text = '正在迁移插件到 ' + $inst.name + ' ...'
+    }
+}
+
+function Step-PluginMigration {
+    $m = $script:PluginMigration
+    if (-not $m -or -not $m.Process.HasExited) { return }
+
+    Read-NewLog
+    $code = $m.Process.ExitCode
+    $inst = $m.TargetInstance
+    $elapsed = [math]::Round(((Get-Date) - $m.StartedAt).TotalSeconds, 1)
+    $script:PluginMigration = $null
+
+    if ($code -eq 0) {
+        Merge-MigratedPluginsConfig $m.SourceHome $m.TargetHome $m.PluginNames $m.SyncPatchConfig
+        Append-Log ([Environment]::NewLine + '插件迁移完成 -> ' + $inst.name + '（共 ' + $m.PluginNames.Count + ' 个插件，耗时 ' + $elapsed + ' 秒）' + [Environment]::NewLine)
+        if ($script:TxtInstallState -and -not $script:Install) {
+            $script:TxtInstallState.Text = '已迁移 ' + $m.PluginNames.Count + ' 个插件到 ' + $inst.name
+        }
+        Prompt-RestartIfRunning $inst '插件'
+    } else {
+        Append-Log ([Environment]::NewLine + '插件迁移失败（退出码 ' + $code + '），请查看上方日志。' + [Environment]::NewLine)
+        if ($script:TxtInstallState -and -not $script:Install) {
+            $script:TxtInstallState.Text = '插件迁移失败（退出码 ' + $code + '）'
+        }
+    }
+}
+
 # ------------------------------------------------------------------ 删除版本
 
 function Get-DirSize ([string]$path) {
@@ -2908,6 +3464,7 @@ function Update-Tick {
     Step-AppUpdateCheck
     Step-HotUpdate
     Step-BackgroundDeletes
+    Step-PluginMigration
 
     foreach ($name in @($script:Running.Keys)) {
         $r = $script:Running[$name]
@@ -3037,6 +3594,28 @@ $window.FindName('btnRemove').Add_Click({
 })
 
 $window.FindName('btnImport').Add_Click({ Import-Local })
+
+$window.FindName('btnMigratePlugins').Add_Click({
+    try {
+        $sel = Get-SelectedInstance
+        $pre = if ($sel) { $sel.name } else { '' }
+        $choice = Show-MigratePluginsDialog $pre
+        if ($choice) { Start-PluginMigration $choice }
+    } catch {
+        Show-Error 'btnMigratePlugins' $_
+    }
+})
+
+$window.FindName('menuMigratePlugins').Add_Click({
+    try {
+        $sel = Get-SelectedInstance
+        $pre = if ($sel) { $sel.name } else { '' }
+        $choice = Show-MigratePluginsDialog $pre
+        if ($choice) { Start-PluginMigration $choice }
+    } catch {
+        Show-Error 'menuMigratePlugins' $_
+    }
+})
 
 $window.FindName('btnEditPort').Add_Click({
     try {
