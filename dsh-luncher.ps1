@@ -291,15 +291,18 @@ function Resolve-RegistryInput ([string]$text) {
 }
 
 function Update-RegistryHint {
-    if (-not $script:TxtRegistryHint) { return }
     $url = Get-RegistryUrl
     $label = Get-RegistryLabel $url
-    if ($label -eq $url) {
-        $script:TxtRegistryHint.Text = '当前：' + $url
-    } else {
-        $script:TxtRegistryHint.Text = '当前：' + $label + '  ' + $url
+    if ($script:TxtRegistryHint) {
+        if ($label -eq $url) {
+            $script:TxtRegistryHint.Text = '当前：' + $url
+        } else {
+            $script:TxtRegistryHint.Text = '当前：' + $label + '  ' + $url
+        }
+        $script:TxtRegistryHint.ToolTip = $script:TxtRegistryHint.Text
     }
-    $script:TxtRegistryHint.ToolTip = $script:TxtRegistryHint.Text
+    if ($script:TxtQuickRegistry) { $script:TxtQuickRegistry.Text = '下载源：' + $label }
+    if ($script:TxtVersionRegistry) { $script:TxtVersionRegistry.Text = '当前下载源：' + $label }
 }
 
 function Set-Registry ([string]$url) {
@@ -827,14 +830,15 @@ function Update-NodeHint {
 
 function Refresh-NodeList ([switch]$LogResult) {
     $nodes = @(Find-NodeInstallations)
+    $target = Get-DefaultNodeEntry
+    $targetKey = if ($target) { $target.Path.ToLowerInvariant() } else { '' }
+
     if ($script:CmbNode) {
         $script:UpdatingNodeCombo = $true
         try {
             $script:CmbNode.ItemsSource = $nodes
             $script:CmbNode.DisplayMemberPath = 'Display'
-            $target = Get-DefaultNodeEntry
-            if ($target) {
-                $targetKey = $target.Path.ToLowerInvariant()
+            if ($targetKey) {
                 $matched = $null
                 foreach ($n in $nodes) {
                     if ($n.Path.ToLowerInvariant() -eq $targetKey) { $matched = $n; break }
@@ -848,6 +852,20 @@ function Refresh-NodeList ([switch]$LogResult) {
             $script:UpdatingNodeCombo = $false
         }
     }
+    if ($script:LstNodes) {
+        $nodeRows = @()
+        foreach ($n in $nodes) {
+            $isActive = ($targetKey -and $n.Path.ToLowerInvariant() -eq $targetKey)
+            $nodeRows += [pscustomobject]@{
+                Version     = $n.Version
+                SourceLabel = $(if ($n.IsDefault) { $n.Source + ' · 系统默认' } else { $n.Source })
+                ActiveLabel = $(if ($isActive) { '★ 全局默认' } else { '可用' })
+                Path        = $n.Path
+            }
+        }
+        $script:LstNodes.ItemsSource = $nodeRows
+    }
+    if ($script:TxtNodeCount) { $script:TxtNodeCount.Text = '（' + $nodes.Count + ' 个）' }
     Update-NodeHint
     if ($script:LstInstances) { Refresh-InstanceList }
     if ($LogResult -and $script:TxtLog) {
@@ -870,8 +888,7 @@ function Set-DefaultNode ([string]$nodePath) {
         $ver = if ($entry) { $entry.Version + '  ' } else { '' }
         Append-Log ('默认 Node 切换为 ' + $ver + $real + [Environment]::NewLine)
     }
-    Update-NodeHint
-    if ($script:LstInstances) { Refresh-InstanceList }
+    Refresh-NodeList
 }
 
 function Select-NodeExeDialog {
@@ -919,6 +936,8 @@ function Set-Theme ([string]$name) {
     $script:Theme = $name
     $button = $script:Window.FindName('btnTheme')
     if ($button) { $button.Content = if ($name -eq 'light') { '深色' } else { '浅色' } }
+    $btnSettings = $script:Window.FindName('btnThemeSettings')
+    if ($btnSettings) { $btnSettings.Content = if ($name -eq 'light') { '切换为深色主题' } else { '切换为浅色主题' } }
 }
 
 function Invoke-LayoutMigration {
@@ -1642,6 +1661,7 @@ function Seed-Home ([string]$homePath) {
 # ------------------------------------------------------------------ 版本
 
 function Get-InstalledVersions {
+    $allInstances = @(Get-Instances)
     $rows = @()
     foreach ($d in @(Get-ChildItem $script:VersionsRoot -Directory -ErrorAction SilentlyContinue)) {
         $pkg = Join-Path $d.FullName 'node_modules\@deepseek-ai\dsh\package.json'
@@ -1650,11 +1670,14 @@ function Get-InstalledVersions {
         # 只有 package.json 没有 libin.js 说明装了一半（中断、磁盘满、被占用），标出来
         $bin = Join-Path $d.FullName 'node_modules\@deepseek-ai\dsh\lib\bin.js'
         $ok = Test-Path $bin
+        $usedCount = @($allInstances | Where-Object { $_.dshVersion -eq $v }).Count
         $rows += [pscustomobject]@{
-            Version = $v
-            Source  = 'versions\'
-            Display = $(if ($ok) { $v } else { $v + '（不完整）' })
-            Ok      = $ok
+            Version    = $v
+            Source     = 'versions\'
+            Display    = $(if ($ok) { $v } else { $v + '（不完整）' })
+            StateLabel = $(if ($ok) { '正常' } else { '不完整' })
+            UsageLabel = $(if ($usedCount -gt 0) { [string]$usedCount + ' 个实例' } else { '未使用' })
+            Ok         = $ok
         }
     }
     return @($rows | Sort-Object Version -Descending)
@@ -1873,25 +1896,38 @@ function Refresh-InstanceList {
     $rows = @()
     foreach ($inst in (Get-Instances)) {
         $status = '已停止'
+        $statusColor = '#94A3B8'
         $r = $script:Running[$inst.name]
         if ($r) {
-            if ($r.Process.HasExited) { $status = '已退出' }
-            elseif ($r.Ready) { $status = '运行中' }
-            else { $status = '启动中' }
+            if ($r.Process.HasExited) { $status = '已退出'; $statusColor = '#DC2626' }
+            elseif ($r.Ready) { $status = '运行中'; $statusColor = '#16A34A' }
+            else { $status = '启动中'; $statusColor = '#2563EB' }
         }
-        $label = if ($inst.source) { '源码 ' + $inst.dshVersion } else { $inst.dshVersion }
-        switch (Get-HomeMode $inst) {
-            'shared'     { $label = $label + '（共享）' }
-            'workspaces' { $label = $label + '（共享工作区）' }
-            'desktop'    { $label = $label + '（桌面端）' }
+        $verLabel = if ($inst.source) { '源码 ' + $inst.dshVersion } else { $inst.dshVersion }
+        $modeLabel = switch (Get-HomeMode $inst) {
+            'shared'     { '共享配置' }
+            'workspaces' { '共享工作区' }
+            'desktop'    { '桌面端' }
+            default      { '独立配置' }
         }
+        $homePath = Get-InstanceHome $inst
+        $nodeLabel = Get-InstanceNodeLabel $inst
+        $tip = '实例：' + $inst.name + [Environment]::NewLine +
+               '版本：' + $verLabel + [Environment]::NewLine +
+               'Node：' + $nodeLabel + [Environment]::NewLine +
+               '配置模式：' + $modeLabel + [Environment]::NewLine +
+               'DSH_HOME：' + $homePath
+        if ($inst.cwd) { $tip += ([Environment]::NewLine + '工作目录：' + $inst.cwd) }
         $rows += [pscustomobject]@{
-            Name    = $inst.name
-            Version = $label
-            Node    = (Get-InstanceNodeLabel $inst)
-            Port    = $inst.port
-            Status  = $status
-            Home    = (Get-InstanceHome $inst)
+            Name        = $inst.name
+            Version     = $verLabel
+            ModeLabel   = $modeLabel
+            Node        = $nodeLabel
+            Port        = $inst.port
+            Status      = $status
+            StatusColor = $statusColor
+            Home        = $homePath
+            Tooltip     = $tip
         }
     }
     $script:LstInstances.ItemsSource = $rows
@@ -1904,12 +1940,29 @@ function Refresh-InstanceList {
     if (-not $script:LstInstances.SelectedItem -and $rows.Count -gt 0) {
         $script:LstInstances.SelectedIndex = 0
     }
+    if ($script:NavInstances) {
+        $script:NavInstances.Content = '实例管理 (' + $rows.Count + ')'
+    }
     $script:LastHash = ($rows | ForEach-Object { $_.Name + ':' + $_.Status }) -join '|'
 }
 
 function Refresh-VersionList {
+    $selectedVer = $null
+    if ($script:LstVersions.SelectedItem) { $selectedVer = $script:LstVersions.SelectedItem.Version }
+
     $rows = @(Get-InstalledVersions)
     $script:LstVersions.ItemsSource = $rows
+    if ($selectedVer) {
+        foreach ($r in $rows) {
+            if ($r.Version -eq $selectedVer) { $script:LstVersions.SelectedItem = $r; break }
+        }
+    }
+    if (-not $script:LstVersions.SelectedItem -and $rows.Count -gt 0) {
+        $script:LstVersions.SelectedIndex = 0
+    }
+    if ($script:TxtVersionCount) { $script:TxtVersionCount.Text = '（' + $rows.Count + ' 个）' }
+    if ($script:NavVersions) { $script:NavVersions.Content = '版本管理 (' + $rows.Count + ')' }
+
     $installed = @($rows | ForEach-Object { $_.Version })
 
     $items = @()
@@ -1928,6 +1981,9 @@ function Refresh-VersionList {
 
     if ($script:Registry) {
         $script:LblLatest.Text = 'dsh 最新：' + $script:Registry.Latest
+        if ($script:TxtTagLatest) { $script:TxtTagLatest.Text = $(if ($script:Registry.Latest) { $script:Registry.Latest } else { '-' }) }
+        if ($script:TxtTagNext)   { $script:TxtTagNext.Text   = $(if ($script:Registry.Next)   { $script:Registry.Next }   else { '-' }) }
+        if ($script:TxtTagAlpha)  { $script:TxtTagAlpha.Text  = $(if ($script:Registry.Alpha)  { $script:Registry.Alpha }  else { '-' }) }
     }
 }
 
@@ -2307,7 +2363,7 @@ function Invoke-RemoveVersion ([string]$version) {
 
 # ------------------------------------------------------------------ 对话框
 
-function Show-AddDialog {
+function Show-AddDialog ([string]$preselectVersion = '') {
     $dlg = [System.Windows.Window]::new()
     $dlg.Title = '新增实例'
     $dlg.Width = 500
@@ -2331,7 +2387,14 @@ function Show-AddDialog {
     $grid.ColumnDefinitions.Add($c0); $grid.ColumnDefinitions.Add($c1)
 
     $versions = @(Get-InstalledVersions | ForEach-Object { $_.Version })
-    $defaultName = 'instance-' + (Get-Instances).Count
+    $defaultName = if ($preselectVersion) {
+        $cand = $preselectVersion
+        $n = 1
+        while (Get-Instances | Where-Object { $_.name -eq $cand }) { $n++; $cand = $preselectVersion + '-' + $n }
+        $cand
+    } else {
+        'instance-' + (Get-Instances).Count
+    }
 
     $labels = @('名称', 'dsh 版本', '端口', '工作目录', 'Node 版本')
     for ($i = 0; $i -lt 5; $i++) {
@@ -2353,7 +2416,11 @@ function Show-AddDialog {
     $cmbVer = [System.Windows.Controls.ComboBox]::new()
     $cmbVer.ItemsSource = $versions
     $cmbVer.Margin = [System.Windows.Thickness]::new(0, 6, 0, 6)
-    if ($versions.Count -gt 0) { $cmbVer.SelectedIndex = 0 }
+    if ($preselectVersion -and ($versions -contains $preselectVersion)) {
+        $cmbVer.SelectedItem = $preselectVersion
+    } elseif ($versions.Count -gt 0) {
+        $cmbVer.SelectedIndex = 0
+    }
     [System.Windows.Controls.Grid]::SetRow($cmbVer, 1); [System.Windows.Controls.Grid]::SetColumn($cmbVer, 1)
     $grid.Children.Add($cmbVer) | Out-Null
 
@@ -2566,12 +2633,50 @@ if (Test-Path $iconFile) {
 
 $script:LstInstances  = $window.FindName('lstInstances')
 $script:LstVersions   = $window.FindName('lstVersions')
+$script:LstNodes      = $window.FindName('lstNodes')
 $script:CmbAvailable  = $window.FindName('cmbAvailable')
 $script:TxtLog        = $window.FindName('txtLog')
 $script:TxtLogPath    = $window.FindName('txtLogPath')
 $script:TxtInstallState = $window.FindName('txtInstallState')
 $script:LblLatest     = $window.FindName('lblLatest')
 $script:BtnInstall    = $window.FindName('btnInstall')
+$script:NavInstances  = $window.FindName('navInstances')
+$script:NavVersions   = $window.FindName('navVersions')
+$script:NavSettings   = $window.FindName('navSettings')
+$script:PageInstances = $window.FindName('pageInstances')
+$script:PageVersions  = $window.FindName('pageVersions')
+$script:PageSettings  = $window.FindName('pageSettings')
+$script:TxtQuickRegistry   = $window.FindName('txtQuickRegistry')
+$script:TxtVersionRegistry = $window.FindName('txtVersionRegistry')
+$script:TxtVersionCount    = $window.FindName('txtVersionCount')
+$script:TxtNodeCount       = $window.FindName('txtNodeCount')
+$script:TxtTagLatest       = $window.FindName('txtTagLatest')
+$script:TxtTagNext         = $window.FindName('txtTagNext')
+$script:TxtTagAlpha        = $window.FindName('txtTagAlpha')
+$script:RowLog        = $window.FindName('rowLog')
+$script:RowSplitter   = $window.FindName('rowSplitter')
+$script:LogCard       = $window.FindName('logCard')
+$script:LogSplitter   = $window.FindName('logSplitter')
+$script:BtnToggleLog  = $window.FindName('btnToggleLog')
+$script:LogCollapsed  = $false
+$script:LastLogHeight = 175
+
+$script:CurrentPage   = 'instances'
+
+function Switch-Page ([string]$page) {
+    $script:CurrentPage = $page
+    $script:PageInstances.Visibility = if ($page -eq 'instances') { 'Visible' } else { 'Collapsed' }
+    $script:PageVersions.Visibility  = if ($page -eq 'versions')  { 'Visible' } else { 'Collapsed' }
+    $script:PageSettings.Visibility  = if ($page -eq 'settings')  { 'Visible' } else { 'Collapsed' }
+    if ($script:NavInstances.IsChecked -ne ($page -eq 'instances')) { $script:NavInstances.IsChecked = ($page -eq 'instances') }
+    if ($script:NavVersions.IsChecked  -ne ($page -eq 'versions'))  { $script:NavVersions.IsChecked  = ($page -eq 'versions') }
+    if ($script:NavSettings.IsChecked  -ne ($page -eq 'settings'))  { $script:NavSettings.IsChecked  = ($page -eq 'settings') }
+    if ($page -eq 'versions') { Refresh-VersionList }
+    if ($page -eq 'settings') { Refresh-NodeList }
+}
+
+$window.FindName('txtInstallRootPath').Text = $script:Root
+$window.FindName('txtDataRootPath').Text = $script:DataRoot
 
 Invoke-DataMigration
 
@@ -2870,6 +2975,152 @@ $script:CmbNode.Add_SelectionChanged({
         if ($picked -and $picked.Path) { Set-DefaultNode $picked.Path }
     } catch {
         Show-Error 'cmbNode' $_
+    }
+})
+
+$script:NavInstances.Add_Checked({ Switch-Page 'instances' })
+$script:NavVersions.Add_Checked({ Switch-Page 'versions' })
+$script:NavSettings.Add_Checked({ Switch-Page 'settings' })
+$window.FindName('btnGoVersions').Add_Click({ Switch-Page 'versions' })
+$window.FindName('btnGoSettings').Add_Click({ Switch-Page 'settings' })
+$window.FindName('btnGoRegistry').Add_Click({ Switch-Page 'settings' })
+
+$script:LstInstances.Add_MouseDoubleClick({
+    try {
+        $inst = Get-SelectedInstance
+        if (-not $inst) { return }
+        $r = $script:Running[$inst.name]
+        if ($r -and $r.Ready) {
+            $target = if ($r.Url) { $r.Url } else { 'http://127.0.0.1:' + $r.Port + '/' }
+            Start-Process $target
+        } elseif (-not $r) {
+            Start-Instance $inst
+        }
+    } catch {
+        Show-Error 'lstInstancesDoubleClick' $_
+    }
+})
+
+$window.FindName('btnCreateFromVersion').Add_Click({
+    try {
+        $row = $script:LstVersions.SelectedItem
+        $ver = if ($row) { $row.Version } else { '' }
+        $result = Show-AddDialog $ver
+        if (-not $result) { return }
+        $created = Save-Instance ([pscustomobject]@{
+            name       = $result.Name
+            dshVersion = $result.Version
+            bin        = (Get-BinPath $result.Version)
+            port       = $result.Port
+            cwd        = $result.Cwd
+            notes      = ''
+            nodePath   = $result.NodePath
+            homeMode   = $result.HomeMode
+        })
+        $homePath = Join-Path $created 'home'
+        if (-not (Test-Path $homePath)) { New-Item -ItemType Directory -Path $homePath -Force | Out-Null; Seed-Home $homePath }
+        Refresh-InstanceList
+        Refresh-VersionList
+        Switch-Page 'instances'
+    } catch {
+        Show-Error 'btnCreateFromVersion' $_
+    }
+})
+
+$window.FindName('btnSetDefaultNode').Add_Click({
+    try {
+        $row = $script:LstNodes.SelectedItem
+        if (-not $row) {
+            [System.Windows.MessageBox]::Show('请先在 Node 列表中选中一个版本。', '提示') | Out-Null
+            return
+        }
+        Set-DefaultNode $row.Path
+    } catch {
+        Show-Error 'btnSetDefaultNode' $_
+    }
+})
+
+$script:LstNodes.Add_MouseDoubleClick({
+    try {
+        $row = $script:LstNodes.SelectedItem
+        if ($row -and $row.Path) { Set-DefaultNode $row.Path }
+    } catch {
+        Show-Error 'lstNodesDoubleClick' $_
+    }
+})
+
+$window.FindName('btnScanNodeSettings').Add_Click({
+    try { Refresh-NodeList -LogResult } catch { Show-Error 'btnScanNodeSettings' $_ }
+})
+
+$window.FindName('btnTestAllRegistry').Add_Click({
+    try {
+        $script:TxtRegistryHint.Text = '正在对全部内置下载源测速...'
+        $lines = @()
+        foreach ($item in $script:Registries) {
+            $base = $item.Url.TrimEnd('/')
+            try {
+                $w = [System.Diagnostics.Stopwatch]::StartNew()
+                $null = Invoke-RestMethod ($base + '/@deepseek-ai%2Fdsh') -TimeoutSec 6
+                $w.Stop()
+                $lines += ($item.Name + '：' + [int]$w.ElapsedMilliseconds + ' ms')
+            } catch {
+                $lines += ($item.Name + '：失败')
+            }
+        }
+        $summary = $lines -join '   |   '
+        $script:TxtRegistryHint.Text = $summary
+        Append-Log ('下载源测速：' + $summary + [Environment]::NewLine)
+    } catch {
+        Show-Error 'btnTestAllRegistry' $_
+    }
+})
+
+$window.FindName('btnOpenDataRoot').Add_Click({
+    try { if (Test-Path $script:DataRoot) { Start-Process explorer.exe $script:DataRoot } } catch { Show-Error 'btnOpenDataRoot' $_ }
+})
+
+$window.FindName('btnThemeSettings').Add_Click({
+    try {
+        $next = if ($script:Theme -eq 'light') { 'dark' } else { 'light' }
+        Set-Theme $next
+        $script:Cfg.theme = $next
+        Save-Config
+    } catch {
+        Show-Error 'btnThemeSettings' $_
+    }
+})
+
+$window.FindName('btnClearLog').Add_Click({
+    $script:TxtLog.Clear()
+})
+
+$window.FindName('btnOpenLogFile').Add_Click({
+    try {
+        $p = $script:TxtLogPath.Text
+        if ($p -and (Test-Path $p)) { Start-Process notepad.exe $p }
+        elseif (Test-Path $script:LogsRoot) { Start-Process explorer.exe $script:LogsRoot }
+    } catch {
+        Show-Error 'btnOpenLogFile' $_
+    }
+})
+
+$script:BtnToggleLog.Add_Click({
+    if (-not $script:LogCollapsed) {
+        if ($script:RowLog.ActualHeight -gt 40) { $script:LastLogHeight = $script:RowLog.ActualHeight }
+        $script:RowLog.Height = [System.Windows.GridLength]::new(0)
+        $script:RowSplitter.Height = [System.Windows.GridLength]::new(0)
+        $script:LogCard.Visibility = 'Collapsed'
+        $script:LogSplitter.Visibility = 'Collapsed'
+        $script:BtnToggleLog.Content = '展开'
+        $script:LogCollapsed = $true
+    } else {
+        $script:RowLog.Height = [System.Windows.GridLength]::new($script:LastLogHeight)
+        $script:RowSplitter.Height = [System.Windows.GridLength]::new(10)
+        $script:LogCard.Visibility = 'Visible'
+        $script:LogSplitter.Visibility = 'Visible'
+        $script:BtnToggleLog.Content = '收起'
+        $script:LogCollapsed = $false
     }
 })
 
