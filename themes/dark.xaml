@@ -1,27 +1,42 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-  <SolidColorBrush x:Key="WindowBrush" Color="#14171D"/>
-  <SolidColorBrush x:Key="PanelBrush" Color="#1E222B"/>
-  <SolidColorBrush x:Key="SubtlePanelBrush" Color="#191D25"/>
-  <SolidColorBrush x:Key="HeaderBrush" Color="#1E222B"/>
-  <SolidColorBrush x:Key="BorderBrush" Color="#2E3440"/>
-  <SolidColorBrush x:Key="TextBrush" Color="#E7EAF0"/>
-  <SolidColorBrush x:Key="MutedBrush" Color="#939CAE"/>
+  <LinearGradientBrush x:Key="WindowBrush" StartPoint="0,0" EndPoint="1,1">
+    <GradientStop Color="#0D1117" Offset="0"/>
+    <GradientStop Color="#121722" Offset="0.55"/>
+    <GradientStop Color="#0F141E" Offset="1"/>
+  </LinearGradientBrush>
+  <SolidColorBrush x:Key="PanelBrush" Color="#1A202C"/>
+  <SolidColorBrush x:Key="SubtlePanelBrush" Color="#151A24"/>
+  <SolidColorBrush x:Key="HeaderBrush" Color="#1A202C"/>
+  <SolidColorBrush x:Key="BorderBrush" Color="#2A3342"/>
+  <SolidColorBrush x:Key="BorderStrongBrush" Color="#3B4659"/>
+  <SolidColorBrush x:Key="TextBrush" Color="#F1F5F9"/>
+  <SolidColorBrush x:Key="MutedBrush" Color="#94A3B8"/>
   <SolidColorBrush x:Key="AccentBrush" Color="#3B82F6"/>
   <SolidColorBrush x:Key="AccentHoverBrush" Color="#2563EB"/>
+  <LinearGradientBrush x:Key="AccentGradientBrush" StartPoint="0,0" EndPoint="1,1">
+    <GradientStop Color="#3B82F6" Offset="0"/>
+    <GradientStop Color="#6366F1" Offset="1"/>
+  </LinearGradientBrush>
+  <LinearGradientBrush x:Key="AccentHoverGradientBrush" StartPoint="0,0" EndPoint="1,1">
+    <GradientStop Color="#2563EB" Offset="0"/>
+    <GradientStop Color="#4F46E5" Offset="1"/>
+  </LinearGradientBrush>
   <SolidColorBrush x:Key="AccentTextBrush" Color="#FFFFFF"/>
-  <SolidColorBrush x:Key="AccentSoftBrush" Color="#1D2D49"/>
-  <SolidColorBrush x:Key="ButtonBrush" Color="#272C36"/>
-  <SolidColorBrush x:Key="ButtonHoverBrush" Color="#313744"/>
-  <SolidColorBrush x:Key="ButtonBorderBrush" Color="#3B4252"/>
-  <SolidColorBrush x:Key="NavTrackBrush" Color="#15181F"/>
-  <SolidColorBrush x:Key="NavActiveBrush" Color="#2A303C"/>
-  <SolidColorBrush x:Key="LogBrush" Color="#12151B"/>
-  <SolidColorBrush x:Key="LogTextBrush" Color="#C2C9D6"/>
-  <SolidColorBrush x:Key="SelectionBrush" Color="#244775"/>
+  <SolidColorBrush x:Key="AccentSoftBrush" Color="#1E293B"/>
+  <SolidColorBrush x:Key="ButtonBrush" Color="#232B3A"/>
+  <SolidColorBrush x:Key="ButtonHoverBrush" Color="#2D374A"/>
+  <SolidColorBrush x:Key="ButtonBorderBrush" Color="#374357"/>
+  <SolidColorBrush x:Key="NavTrackBrush" Color="#111620"/>
+  <SolidColorBrush x:Key="NavActiveBrush" Color="#252E3F"/>
+  <SolidColorBrush x:Key="LogBrush" Color="#11151E"/>
+  <SolidColorBrush x:Key="LogTextBrush" Color="#CBD5E1"/>
+  <SolidColorBrush x:Key="SelectionBrush" Color="#1E3A5F"/>
   <SolidColorBrush x:Key="SelectionTextBrush" Color="#EFF6FF"/>
   <SolidColorBrush x:Key="DangerBrush" Color="#F87171"/>
   <SolidColorBrush x:Key="SuccessBrush" Color="#4ADE80"/>
   <SolidColorBrush x:Key="WarningBrush" Color="#FBBF24"/>
-  <SolidColorBrush x:Key="HeaderRowBrush" Color="#242934"/>
+  <SolidColorBrush x:Key="HeaderRowBrush" Color="#1F2634"/>
+  <SolidColorBrush x:Key="ScrollThumbBrush" Color="#3B4659"/>
+  <SolidColorBrush x:Key="ScrollThumbHoverBrush" Color="#526077"/>
 </ResourceDictionary>

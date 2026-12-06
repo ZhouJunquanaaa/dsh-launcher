@@ -8,14 +8,20 @@
         UseLayoutRounding="True" SnapsToDevicePixels="True">
 
   <Window.Resources>
-    <DropShadowEffect x:Key="CardShadow" BlurRadius="14" ShadowDepth="1" Direction="270"
-                      Color="#000000" Opacity="0.06"/>
+    <DropShadowEffect x:Key="CardShadow" BlurRadius="18" ShadowDepth="2" Direction="270"
+                      Color="#0F172A" Opacity="0.06"/>
+    <DropShadowEffect x:Key="PrimaryGlow" BlurRadius="14" ShadowDepth="2" Direction="270"
+                      Color="#2563EB" Opacity="0.24"/>
+    <DropShadowEffect x:Key="TabActiveShadow" BlurRadius="8" ShadowDepth="1" Direction="270"
+                      Color="#0F172A" Opacity="0.08"/>
+    <DropShadowEffect x:Key="PopupShadow" BlurRadius="16" ShadowDepth="3" Direction="270"
+                      Color="#0F172A" Opacity="0.14"/>
 
     <Style x:Key="CardStyle" TargetType="Border">
       <Setter Property="Background" Value="{DynamicResource PanelBrush}"/>
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
       <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="CornerRadius" Value="12"/>
       <Setter Property="Effect" Value="{StaticResource CardShadow}"/>
     </Style>
 
@@ -23,9 +29,72 @@
       <Setter Property="Background" Value="{DynamicResource SubtlePanelBrush}"/>
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
       <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="CornerRadius" Value="9"/>
     </Style>
 
+    <!-- 极简现代细滚动条 -->
+    <Style x:Key="SlimScrollThumb" TargetType="Thumb">
+      <Setter Property="OverridesDefaultStyle" Value="True"/>
+      <Setter Property="IsTabStop" Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Thumb">
+            <Border x:Name="thumbBd" Background="{DynamicResource ScrollThumbBrush}"
+                    CornerRadius="3.5" Margin="2"/>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="thumbBd" Property="Background" Value="{DynamicResource ScrollThumbHoverBrush}"/>
+              </Trigger>
+              <Trigger Property="IsDragging" Value="True">
+                <Setter TargetName="thumbBd" Property="Background" Value="{DynamicResource AccentBrush}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="ScrollBar">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Width" Value="10"/>
+      <Setter Property="MinWidth" Value="10"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Grid Background="Transparent">
+              <Track x:Name="PART_Track" IsDirectionReversed="True">
+                <Track.Thumb>
+                  <Thumb Style="{StaticResource SlimScrollThumb}"/>
+                </Track.Thumb>
+              </Track>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="Orientation" Value="Horizontal">
+          <Setter Property="Width" Value="Auto"/>
+          <Setter Property="MinWidth" Value="0"/>
+          <Setter Property="Height" Value="10"/>
+          <Setter Property="MinHeight" Value="10"/>
+          <Setter Property="Template">
+            <Setter.Value>
+              <ControlTemplate TargetType="ScrollBar">
+                <Grid Background="Transparent">
+                  <Track x:Name="PART_Track" IsDirectionReversed="False">
+                    <Track.Thumb>
+                      <Thumb Style="{StaticResource SlimScrollThumb}"/>
+                    </Track.Thumb>
+                  </Track>
+                </Grid>
+              </ControlTemplate>
+            </Setter.Value>
+          </Setter>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+
+    <!-- 现代圆角按钮（带按压微缩放动效） -->
     <Style x:Key="SecondaryButton" TargetType="Button">
       <Setter Property="Background" Value="{DynamicResource ButtonBrush}"/>
       <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
@@ -33,20 +102,42 @@
       <Setter Property="Padding" Value="13,7"/>
       <Setter Property="Margin" Value="0,0,8,0"/>
       <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="RenderTransformOrigin" Value="0.5,0.5"/>
+      <Setter Property="RenderTransform">
+        <Setter.Value>
+          <ScaleTransform ScaleX="1" ScaleY="1"/>
+        </Setter.Value>
+      </Setter>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
             <Border x:Name="bd" Background="{TemplateBinding Background}"
                     BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"
-                    CornerRadius="7" Padding="{TemplateBinding Padding}">
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource ButtonHoverBrush}"/>
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource BorderStrongBrush}"/>
               </Trigger>
               <Trigger Property="IsPressed" Value="True">
-                <Setter TargetName="bd" Property="Opacity" Value="0.78"/>
+                <Trigger.EnterActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.965" Duration="0:0:0.07"/>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.965" Duration="0:0:0.07"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.EnterActions>
+                <Trigger.ExitActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1.0" Duration="0:0:0.12"/>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1.0" Duration="0:0:0.12"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.ExitActions>
               </Trigger>
               <Trigger Property="IsEnabled" Value="False">
                 <Setter TargetName="bd" Property="Opacity" Value="0.42"/>
@@ -58,26 +149,44 @@
     </Style>
 
     <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
-      <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
+      <Setter Property="Background" Value="{DynamicResource AccentGradientBrush}"/>
       <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}"/>
-      <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
             <Border x:Name="bd" Background="{TemplateBinding Background}"
-                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"
-                    CornerRadius="7" Padding="{TemplateBinding Padding}">
+                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="0"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}"
+                    Effect="{StaticResource PrimaryGlow}">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentHoverBrush}"/>
+                <Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentHoverGradientBrush}"/>
               </Trigger>
               <Trigger Property="IsPressed" Value="True">
-                <Setter TargetName="bd" Property="Opacity" Value="0.86"/>
+                <Trigger.EnterActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.96" Duration="0:0:0.07"/>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.96" Duration="0:0:0.07"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.EnterActions>
+                <Trigger.ExitActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1.0" Duration="0:0:0.12"/>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1.0" Duration="0:0:0.12"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.ExitActions>
               </Trigger>
               <Trigger Property="IsEnabled" Value="False">
                 <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                <Setter TargetName="bd" Property="Effect" Value="{x:Null}"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -101,16 +210,129 @@
 
     <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}"/>
 
+    <!-- 现代圆角下拉框（深浅色主题统一适配） -->
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Padding" Value="10,7"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBoxItem">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    CornerRadius="6" Margin="3,1" Padding="{TemplateBinding Padding}">
+              <ContentPresenter VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsHighlighted" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ButtonHoverBrush}"/>
+              </Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="{DynamicResource SelectionBrush}"/>
+                <Setter Property="Foreground" Value="{DynamicResource SelectionTextBrush}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="ComboBox">
+      <Setter Property="Background" Value="{DynamicResource ButtonBrush}"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource ButtonBorderBrush}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="10,4,28,4"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <Border x:Name="mainBd" Background="{TemplateBinding Background}"
+                      BorderBrush="{TemplateBinding BorderBrush}"
+                      BorderThickness="{TemplateBinding BorderThickness}"
+                      CornerRadius="8"/>
+              <ToggleButton x:Name="toggleBtn" Focusable="False" ClickMode="Press"
+                            IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType="ToggleButton">
+                    <Grid Background="Transparent">
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="26"/>
+                      </Grid.ColumnDefinitions>
+                      <Path x:Name="arrow" Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center"
+                            Data="M 0 0 L 4 4 L 8 0" Stroke="{DynamicResource MutedBrush}"
+                            StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                    </Grid>
+                  </ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <ContentPresenter x:Name="contentSite" IsHitTestVisible="False"
+                                Content="{TemplateBinding SelectionBoxItem}"
+                                ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"
+                                Margin="{TemplateBinding Padding}"
+                                VerticalAlignment="Center" HorizontalAlignment="Left"/>
+              <TextBox x:Name="PART_EditableTextBox" Visibility="Hidden"
+                       Background="Transparent" Foreground="{DynamicResource TextBrush}"
+                       CaretBrush="{DynamicResource TextBrush}" BorderThickness="0"
+                       Padding="0" Margin="{TemplateBinding Padding}"
+                       VerticalAlignment="Center" IsReadOnly="{TemplateBinding IsReadOnly}"/>
+              <Popup x:Name="Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}"
+                     AllowsTransparency="True" Focusable="False" PopupAnimation="Slide" VerticalOffset="4">
+                <Border MinWidth="{TemplateBinding ActualWidth}" MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                        Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                        BorderThickness="1" CornerRadius="9" Padding="2,4" Effect="{StaticResource PopupShadow}"
+                        Margin="4,0,8,8">
+                  <ScrollViewer SnapsToDevicePixels="True" VerticalScrollBarVisibility="Auto">
+                    <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsEditable" Value="True">
+                <Setter TargetName="PART_EditableTextBox" Property="Visibility" Value="Visible"/>
+                <Setter TargetName="contentSite" Property="Visibility" Value="Hidden"/>
+                <Setter TargetName="toggleBtn" Property="HorizontalAlignment" Value="Right"/>
+                <Setter TargetName="toggleBtn" Property="Width" Value="28"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="mainBd" Property="BorderBrush" Value="{DynamicResource BorderStrongBrush}"/>
+              </Trigger>
+              <Trigger Property="IsDropDownOpen" Value="True">
+                <Setter TargetName="mainBd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="mainBd" Property="Opacity" Value="0.45"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- 三段式胶囊导航标签 -->
     <Style x:Key="NavTabStyle" TargetType="RadioButton">
       <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
       <Setter Property="FontWeight" Value="Normal"/>
       <Setter Property="FontSize" Value="13"/>
-      <Setter Property="Padding" Value="16,7"/>
+      <Setter Property="Padding" Value="17,7"/>
       <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="RenderTransformOrigin" Value="0.5,0.5"/>
+      <Setter Property="RenderTransform">
+        <Setter.Value>
+          <ScaleTransform ScaleX="1" ScaleY="1"/>
+        </Setter.Value>
+      </Setter>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="RadioButton">
-            <Border x:Name="bd" Background="Transparent" CornerRadius="7" Padding="{TemplateBinding Padding}">
+            <Border x:Name="bd" Background="Transparent" BorderBrush="Transparent" BorderThickness="1"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
@@ -119,8 +341,28 @@
               </Trigger>
               <Trigger Property="IsChecked" Value="True">
                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource NavActiveBrush}"/>
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
+                <Setter TargetName="bd" Property="Effect" Value="{StaticResource TabActiveShadow}"/>
                 <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
                 <Setter Property="FontWeight" Value="SemiBold"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Trigger.EnterActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.96" Duration="0:0:0.06"/>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.96" Duration="0:0:0.06"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.EnterActions>
+                <Trigger.ExitActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1.0" Duration="0:0:0.1"/>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1.0" Duration="0:0:0.1"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.ExitActions>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -140,23 +382,23 @@
     <Style TargetType="GridViewColumnHeader">
       <Setter Property="Background" Value="{DynamicResource HeaderRowBrush}"/>
       <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
-      <Setter Property="Padding" Value="12,9"/>
+      <Setter Property="Padding" Value="12,10"/>
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
       <Setter Property="BorderThickness" Value="0,0,1,1"/>
       <Setter Property="HorizontalContentAlignment" Value="Left"/>
-      <Setter Property="FontWeight" Value="Normal"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="FontSize" Value="12"/>
     </Style>
 
     <Style TargetType="ListViewItem">
       <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
-      <Setter Property="Padding" Value="8,7"/>
+      <Setter Property="Padding" Value="8,8"/>
       <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="ListViewItem">
-            <Border x:Name="bd" Background="Transparent" Padding="{TemplateBinding Padding}"
-                    CornerRadius="6" Margin="3,1.5">
+            <Border x:Name="bd" Background="Transparent" BorderBrush="Transparent" BorderThickness="1"
+                    Padding="{TemplateBinding Padding}" CornerRadius="7" Margin="4,2">
               <GridViewRowPresenter VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
@@ -165,6 +407,7 @@
               </Trigger>
               <Trigger Property="IsSelected" Value="True">
                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource SelectionBrush}"/>
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
                 <Setter Property="Foreground" Value="{DynamicResource SelectionTextBrush}"/>
               </Trigger>
             </ControlTemplate.Triggers>
@@ -179,11 +422,6 @@
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
       <Setter Property="Padding" Value="10,8"/>
       <Setter Property="CaretBrush" Value="{DynamicResource TextBrush}"/>
-    </Style>
-
-    <Style TargetType="ComboBox">
-      <Setter Property="Padding" Value="10,5"/>
-      <Setter Property="Margin" Value="0,0,8,0"/>
     </Style>
 
     <Style TargetType="TextBlock">
@@ -203,17 +441,20 @@
     </Style>
   </Window.Resources>
 
-  <Grid Margin="16">
+  <Grid x:Name="rootGrid" Margin="16">
+    <Grid.RenderTransform>
+      <TranslateTransform x:Name="xfRoot" Y="0"/>
+    </Grid.RenderTransform>
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="*" MinHeight="300"/>
       <RowDefinition x:Name="rowSplitter" Height="10"/>
       <RowDefinition Height="Auto"/>
-      <RowDefinition x:Name="rowLog" Height="175" MinHeight="0"/>
+      <RowDefinition x:Name="rowLog" Height="170" MinHeight="0"/>
     </Grid.RowDefinitions>
 
     <!-- 顶部一体化导航栏 -->
-    <Border Grid.Row="0" Style="{StaticResource CardStyle}" Padding="18,12" Margin="0,0,0,12">
+    <Border Grid.Row="0" Style="{StaticResource CardStyle}" Padding="16,11" Margin="0,0,0,12">
       <Grid>
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="Auto"/>
@@ -221,37 +462,52 @@
           <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
 
-        <!-- 品牌与版本 -->
+        <!-- 品牌图标与版本徽章 -->
         <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-          <TextBlock Text="dsh-luncher" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center"/>
-          <Border Background="{DynamicResource NavTrackBrush}" CornerRadius="5" Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center">
-            <TextBlock x:Name="txtAppVersion" Text="v0.0.0" Style="{StaticResource MutedText}" FontSize="11"/>
+          <Border Width="34" Height="34" CornerRadius="9" Background="{DynamicResource AccentSoftBrush}"
+                  BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" Margin="0,0,10,0"
+                  VerticalAlignment="Center" Padding="3">
+            <Image x:Name="imgBrandIcon" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
           </Border>
+          <StackPanel VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <TextBlock Text="dsh-luncher" FontSize="18" FontWeight="Bold" VerticalAlignment="Center"/>
+              <Border Background="{DynamicResource AccentSoftBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                      BorderThickness="1" CornerRadius="6" Padding="7,1.5" Margin="8,0,0,0" VerticalAlignment="Center">
+                <TextBlock x:Name="txtAppVersion" Text="v0.0.0" Foreground="{DynamicResource AccentBrush}"
+                           FontSize="11" FontWeight="SemiBold"/>
+              </Border>
+            </StackPanel>
+            <TextBlock Text="多版本 · 独立插件 · 一键热更" Style="{StaticResource MutedText}" FontSize="11" Margin="0,1,0,0"/>
+          </StackPanel>
         </StackPanel>
 
         <!-- 三段式主导航 -->
         <Border Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center"
-                Background="{DynamicResource NavTrackBrush}" CornerRadius="9" Padding="4">
+                Background="{DynamicResource NavTrackBrush}" CornerRadius="10" Padding="4">
           <StackPanel Orientation="Horizontal">
             <RadioButton x:Name="navInstances" GroupName="MainNav" Content="实例管理" Style="{StaticResource NavTabStyle}" IsChecked="True"/>
-            <RadioButton x:Name="navVersions" GroupName="MainNav" Content="版本管理" Style="{StaticResource NavTabStyle}" Margin="2,0,0,0"/>
-            <RadioButton x:Name="navSettings" GroupName="MainNav" Content="环境设置" Style="{StaticResource NavTabStyle}" Margin="2,0,0,0"/>
+            <RadioButton x:Name="navVersions" GroupName="MainNav" Content="版本管理" Style="{StaticResource NavTabStyle}" Margin="3,0,0,0"/>
+            <RadioButton x:Name="navSettings" GroupName="MainNav" Content="环境设置" Style="{StaticResource NavTabStyle}" Margin="3,0,0,0"/>
           </StackPanel>
         </Border>
 
         <!-- 全局状态与操作 -->
         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-          <Button x:Name="btnAppUpdate" Content="检查 APP 更新" Margin="0,0,6,0"/>
-          <Button x:Name="btnTheme" Content="深色" Style="{StaticResource GhostButton}" Margin="0"/>
+          <Button x:Name="btnAppUpdate" Content="↑ 检查 APP 更新" Margin="0,0,6,0"/>
+          <Button x:Name="btnTheme" Content="☾ 深色" Style="{StaticResource GhostButton}" Margin="0"/>
         </StackPanel>
       </Grid>
     </Border>
 
-    <!-- 中间主工作区（3 页切换） -->
+    <!-- 中间主工作区（3 页带切换动效） -->
     <Grid Grid.Row="1">
 
       <!-- ==================== 页面 1：实例管理 ==================== -->
       <Border x:Name="pageInstances" Style="{StaticResource CardStyle}" Padding="16" Visibility="Visible">
+        <Border.RenderTransform>
+          <TranslateTransform x:Name="xfInstances" Y="0"/>
+        </Border.RenderTransform>
         <Grid>
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -268,21 +524,21 @@
               <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <StackPanel Grid.Column="0" Orientation="Horizontal">
-              <Button x:Name="btnStart" Content="启动" Style="{StaticResource PrimaryButton}" Padding="18,7"/>
-              <Button x:Name="btnStop" Content="停止"/>
-              <Button x:Name="btnOpen" Content="打开网页" Margin="0"/>
+              <Button x:Name="btnStart" Content="▶ 启动" Style="{StaticResource PrimaryButton}" Padding="18,7"/>
+              <Button x:Name="btnStop" Content="■ 停止"/>
+              <Button x:Name="btnOpen" Content="↗ 打开网页" Margin="0"/>
             </StackPanel>
             <StackPanel Grid.Column="2" Orientation="Horizontal">
-              <Button x:Name="btnAdd" Content="+ 新增实例"/>
+              <Button x:Name="btnAdd" Content="＋ 新增实例"/>
               <Button x:Name="btnAddSource" Content="添加源码"/>
-              <Button x:Name="btnMigratePlugins" Content="迁移插件"/>
+              <Button x:Name="btnMigratePlugins" Content="⇄ 迁移插件"/>
               <Button x:Name="btnEditPort" Content="改端口"/>
               <Button x:Name="btnImport" Content="导入本机"/>
               <Button x:Name="btnRemove" Content="删除" Margin="0"/>
             </StackPanel>
           </Grid>
 
-          <!-- 环境速览快捷条：首页直接切 Node、一眼看镜像与版本 -->
+          <!-- 环境速览快捷条 -->
           <Border Grid.Row="1" Style="{StaticResource SubtleCardStyle}" Padding="12,7" Margin="0,0,0,10">
             <Grid>
               <Grid.ColumnDefinitions>
@@ -292,8 +548,8 @@
               </Grid.ColumnDefinitions>
               <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                 <TextBlock Text="默认 Node：" Style="{StaticResource MutedText}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                <ComboBox x:Name="cmbNode" Width="210" Height="28" Margin="0,0,4,0"/>
-                <Button x:Name="btnScanNode" Content="扫描" Style="{StaticResource GhostButton}" Padding="8,4" Margin="0,0,4,0"/>
+                <ComboBox x:Name="cmbNode" Width="215" Height="29" Margin="0,0,4,0"/>
+                <Button x:Name="btnScanNode" Content="⟳ 扫描" Style="{StaticResource GhostButton}" Padding="8,4" Margin="0,0,4,0"/>
                 <Button x:Name="btnGoSettings" Content="环境设置 →" Style="{StaticResource LinkButton}" VerticalAlignment="Center"/>
               </StackPanel>
               <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -328,24 +584,45 @@
             </ListView.ContextMenu>
             <ListView.View>
               <GridView>
-                <GridViewColumn Header="名称" Width="155" DisplayMemberBinding="{Binding Name}"/>
-                <GridViewColumn Header="dsh 版本" Width="165" DisplayMemberBinding="{Binding Version}"/>
-                <GridViewColumn Header="配置模式" Width="128" DisplayMemberBinding="{Binding ModeLabel}"/>
+                <GridViewColumn Header="名称" Width="150" DisplayMemberBinding="{Binding Name}"/>
+                <GridViewColumn Header="dsh 版本" Width="160" DisplayMemberBinding="{Binding Version}"/>
+                <GridViewColumn Header="配置模式" Width="130" DisplayMemberBinding="{Binding ModeLabel}"/>
                 <GridViewColumn Header="Node 版本" Width="150" DisplayMemberBinding="{Binding Node}"/>
-                <GridViewColumn Header="端口" Width="68" DisplayMemberBinding="{Binding Port}"/>
-                <GridViewColumn Header="状态" Width="100">
+                <GridViewColumn Header="端口" Width="66" DisplayMemberBinding="{Binding Port}"/>
+                <GridViewColumn Header="状态" Width="108">
                   <GridViewColumn.CellTemplate>
                     <DataTemplate>
-                      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Ellipse Width="8" Height="8" Fill="{Binding StatusColor}" Margin="0,0,7,0" VerticalAlignment="Center"/>
-                        <TextBlock Text="{Binding Status}" VerticalAlignment="Center"/>
-                      </StackPanel>
+                      <Border Background="{Binding StatusBg}" CornerRadius="10" Padding="9,3" HorizontalAlignment="Left">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                          <Ellipse x:Name="statusDot" Width="7" Height="7" Fill="{Binding StatusColor}" Margin="0,0,6,0" VerticalAlignment="Center">
+                            <Ellipse.Style>
+                              <Style TargetType="Ellipse">
+                                <Style.Triggers>
+                                  <DataTrigger Binding="{Binding StatusPulse}" Value="True">
+                                    <DataTrigger.EnterActions>
+                                      <BeginStoryboard x:Name="pulseSb">
+                                        <Storyboard RepeatBehavior="Forever" AutoReverse="True">
+                                          <DoubleAnimation Storyboard.TargetProperty="Opacity" From="1.0" To="0.28" Duration="0:0:1.1"/>
+                                        </Storyboard>
+                                      </BeginStoryboard>
+                                    </DataTrigger.EnterActions>
+                                    <DataTrigger.ExitActions>
+                                      <StopStoryboard BeginStoryboardName="pulseSb"/>
+                                    </DataTrigger.ExitActions>
+                                  </DataTrigger>
+                                </Style.Triggers>
+                              </Style>
+                            </Ellipse.Style>
+                          </Ellipse>
+                          <TextBlock Text="{Binding Status}" Foreground="{Binding StatusColor}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        </StackPanel>
+                      </Border>
                     </DataTemplate>
                   </GridViewColumn.CellTemplate>
                 </GridViewColumn>
-                <GridViewColumn Width="370" DisplayMemberBinding="{Binding Home}">
+                <GridViewColumn Width="340" DisplayMemberBinding="{Binding Home}">
                   <GridViewColumn.Header>
-                    <TextBlock Text="DSH_HOME" Foreground="{DynamicResource MutedBrush}"/>
+                    <TextBlock Text="DSH_HOME" Foreground="{DynamicResource MutedBrush}" FontWeight="SemiBold"/>
                   </GridViewColumn.Header>
                 </GridViewColumn>
               </GridView>
@@ -354,19 +631,22 @@
 
           <TextBlock Grid.Row="3" x:Name="txtHint" Margin="2,10,0,0" TextWrapping="Wrap"
                      Style="{StaticResource MutedText}"
-                     Text="提示：双击实例可快速启动或打开网页；右键菜单可修改端口、为单实例指定 Node 版本或切换配置来源。"/>
+                     Text="提示：双击实例可快速启动或打开网页；右键菜单可修改端口、单独指定 Node、迁移插件或从桌面端同步模型配置。"/>
         </Grid>
       </Border>
 
       <!-- ==================== 页面 2：版本管理 ==================== -->
       <Grid x:Name="pageVersions" Visibility="Collapsed">
+        <Grid.RenderTransform>
+          <TranslateTransform x:Name="xfVersions" Y="0"/>
+        </Grid.RenderTransform>
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="1.45*"/>
           <ColumnDefinition Width="14"/>
           <ColumnDefinition Width="1*"/>
         </Grid.ColumnDefinitions>
 
-        <!-- 左卡：已安装版本（撑满全高，再多版本也能一眼全看清） -->
+        <!-- 左卡：已安装版本 -->
         <Border Grid.Column="0" Style="{StaticResource CardStyle}" Padding="16">
           <Grid>
             <Grid.RowDefinitions>
@@ -385,7 +665,7 @@
                 <TextBlock x:Name="txtVersionCount" Text="（0 个）" Style="{StaticResource MutedText}" VerticalAlignment="Center" Margin="4,0,0,0"/>
               </StackPanel>
               <StackPanel Grid.Column="1" Orientation="Horizontal">
-                <Button x:Name="btnCreateFromVersion" Content="用此版本建实例"/>
+                <Button x:Name="btnCreateFromVersion" Content="＋ 用此版本建实例"/>
                 <Button x:Name="btnRemoveVersion" Content="删除版本" Margin="0"/>
               </StackPanel>
             </Grid>
@@ -423,7 +703,7 @@
                 <ColumnDefinition Width="Auto"/>
               </Grid.ColumnDefinitions>
               <TextBlock Grid.Column="0" Text="安装新版本" Style="{StaticResource SectionTitle}" VerticalAlignment="Center"/>
-              <Button Grid.Column="1" x:Name="btnCheckUpdate" Content="检查 dsh 更新" Margin="0"/>
+              <Button Grid.Column="1" x:Name="btnCheckUpdate" Content="⟳ 检查 dsh 更新" Margin="0"/>
             </Grid>
 
             <!-- dist-tags 卡片 -->
@@ -435,21 +715,21 @@
                 <ColumnDefinition Width="8"/>
                 <ColumnDefinition Width="*"/>
               </Grid.ColumnDefinitions>
-              <Border Grid.Column="0" Style="{StaticResource SubtleCardStyle}" Padding="10,8">
+              <Border Grid.Column="0" Style="{StaticResource SubtleCardStyle}" Padding="11,9">
                 <StackPanel>
-                  <TextBlock Text="latest" Style="{StaticResource MutedText}" FontSize="11"/>
+                  <TextBlock Text="latest" Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold" FontSize="11"/>
                   <TextBlock x:Name="txtTagLatest" Text="-" FontWeight="SemiBold" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
                 </StackPanel>
               </Border>
-              <Border Grid.Column="2" Style="{StaticResource SubtleCardStyle}" Padding="10,8">
+              <Border Grid.Column="2" Style="{StaticResource SubtleCardStyle}" Padding="11,9">
                 <StackPanel>
-                  <TextBlock Text="next" Style="{StaticResource MutedText}" FontSize="11"/>
+                  <TextBlock Text="next" Foreground="{DynamicResource SuccessBrush}" FontWeight="SemiBold" FontSize="11"/>
                   <TextBlock x:Name="txtTagNext" Text="-" FontWeight="SemiBold" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
                 </StackPanel>
               </Border>
-              <Border Grid.Column="4" Style="{StaticResource SubtleCardStyle}" Padding="10,8">
+              <Border Grid.Column="4" Style="{StaticResource SubtleCardStyle}" Padding="11,9">
                 <StackPanel>
-                  <TextBlock Text="alpha" Style="{StaticResource MutedText}" FontSize="11"/>
+                  <TextBlock Text="alpha" Foreground="{DynamicResource WarningBrush}" FontWeight="SemiBold" FontSize="11"/>
                   <TextBlock x:Name="txtTagAlpha" Text="-" FontWeight="SemiBold" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
                 </StackPanel>
               </Border>
@@ -466,7 +746,7 @@
             </StackPanel>
 
             <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,4,0,0">
-              <Button x:Name="btnInstall" Content="下载并安装" Style="{StaticResource PrimaryButton}" Padding="20,8" Margin="0"/>
+              <Button x:Name="btnInstall" Content="↓ 下载并安装" Style="{StaticResource PrimaryButton}" Padding="20,8" Margin="0"/>
             </StackPanel>
 
             <Border Grid.Row="4" Style="{StaticResource SubtleCardStyle}" Padding="12,10" Margin="0,14,0,0" VerticalAlignment="Top">
@@ -481,13 +761,16 @@
 
       <!-- ==================== 页面 3：环境设置 ==================== -->
       <Grid x:Name="pageSettings" Visibility="Collapsed">
+        <Grid.RenderTransform>
+          <TranslateTransform x:Name="xfSettings" Y="0"/>
+        </Grid.RenderTransform>
         <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="1.5*"/>
+          <ColumnDefinition Width="1.6*"/>
           <ColumnDefinition Width="14"/>
           <ColumnDefinition Width="1*"/>
         </Grid.ColumnDefinitions>
 
-        <!-- 左卡：Node.js 运行环境（完整表格，告别拥挤下拉） -->
+        <!-- 左卡：Node.js 运行环境 -->
         <Border Grid.Column="0" Style="{StaticResource CardStyle}" Padding="16">
           <Grid>
             <Grid.RowDefinitions>
@@ -506,8 +789,8 @@
                 <TextBlock x:Name="txtNodeCount" Text="（0 个）" Style="{StaticResource MutedText}" VerticalAlignment="Center" Margin="4,0,0,0"/>
               </StackPanel>
               <StackPanel Grid.Column="1" Orientation="Horizontal">
-                <Button x:Name="btnSetDefaultNode" Content="设为全局默认" Style="{StaticResource PrimaryButton}"/>
-                <Button x:Name="btnScanNodeSettings" Content="重新扫描"/>
+                <Button x:Name="btnSetDefaultNode" Content="★ 设为全局默认" Style="{StaticResource PrimaryButton}"/>
+                <Button x:Name="btnScanNodeSettings" Content="⟳ 重新扫描"/>
                 <Button x:Name="btnBrowseNode" Content="浏览…" Margin="0"/>
               </StackPanel>
             </Grid>
@@ -520,9 +803,9 @@
               </ListView.ItemContainerStyle>
               <ListView.View>
                 <GridView>
-                  <GridViewColumn Header="版本" Width="82" DisplayMemberBinding="{Binding Version}"/>
-                  <GridViewColumn Header="来源" Width="105" DisplayMemberBinding="{Binding SourceLabel}"/>
-                  <GridViewColumn Header="状态" Width="82" DisplayMemberBinding="{Binding ActiveLabel}"/>
+                  <GridViewColumn Header="版本" Width="76" DisplayMemberBinding="{Binding Version}"/>
+                  <GridViewColumn Header="来源" Width="98" DisplayMemberBinding="{Binding SourceLabel}"/>
+                  <GridViewColumn Header="状态" Width="80" DisplayMemberBinding="{Binding ActiveLabel}"/>
                   <GridViewColumn Header="路径" Width="375" DisplayMemberBinding="{Binding Path}"/>
                 </GridView>
               </ListView.View>
@@ -551,7 +834,7 @@
                   <ColumnDefinition Width="Auto"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <ComboBox Grid.Column="0" x:Name="cmbRegistry" Height="32" IsEditable="True" Margin="0"/>
+                <ComboBox Grid.Column="0" x:Name="cmbRegistry" Height="33" IsEditable="True" Margin="0"/>
                 <Button Grid.Column="1" x:Name="btnTestRegistry" Content="测速" Margin="8,0,0,0"/>
                 <Button Grid.Column="2" x:Name="btnTestAllRegistry" Content="全部测速" Style="{StaticResource GhostButton}" Margin="4,0,0,0"/>
               </Grid>

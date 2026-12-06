@@ -1089,15 +1089,34 @@ function New-ThemeDictionary ([string]$name) {
     return [System.Windows.Markup.XamlReader]::Parse((Get-Content $file -Raw -Encoding utf8))
 }
 
+function Invoke-FadeSlideAnimation ($element, $transform, [double]$fromY = 10, [int]$ms = 220) {
+    if (-not $element) { return }
+    try {
+        $ease = [System.Windows.Media.Animation.CubicEase]::new()
+        $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+
+        $fade = [System.Windows.Media.Animation.DoubleAnimation]::new(0.08, 1.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds($ms)))
+        $fade.EasingFunction = $ease
+        $element.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fade)
+
+        if ($transform) {
+            $slide = [System.Windows.Media.Animation.DoubleAnimation]::new($fromY, 0.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds($ms + 30)))
+            $slide.EasingFunction = $ease
+            $transform.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $slide)
+        }
+    } catch { }
+}
+
 function Set-Theme ([string]$name) {
     $dictionary = New-ThemeDictionary $name
     $script:Window.Resources.MergedDictionaries.Clear()
     $script:Window.Resources.MergedDictionaries.Add($dictionary)
     $script:Theme = $name
     $button = $script:Window.FindName('btnTheme')
-    if ($button) { $button.Content = if ($name -eq 'light') { '深色' } else { '浅色' } }
+    if ($button) { $button.Content = if ($name -eq 'light') { '☾ 深色' } else { '☀ 浅色' } }
     $btnSettings = $script:Window.FindName('btnThemeSettings')
     if ($btnSettings) { $btnSettings.Content = if ($name -eq 'light') { '切换为深色主题' } else { '切换为浅色主题' } }
+    if ($script:LstInstances -and $script:LstInstances.ItemsSource) { Refresh-InstanceList }
 }
 
 function Invoke-LayoutMigration {
@@ -1215,28 +1234,28 @@ function Update-AppVersionLabel {
     if (-not $script:BtnAppUpdate) { return }
 
     if ($script:HotUpdate) {
-        $script:BtnAppUpdate.Content = '升级中...'
+        $script:BtnAppUpdate.Content = '⟳ 升级中...'
         $script:BtnAppUpdate.Style = $script:Window.FindResource('PrimaryButton')
         $script:BtnAppUpdate.IsEnabled = $false
         return
     }
     if ($script:AppUpdateCheck) {
-        $script:BtnAppUpdate.Content = '检查中...'
+        $script:BtnAppUpdate.Content = '⟳ 检查中...'
         $script:BtnAppUpdate.Style = $script:Window.FindResource('SecondaryButton')
         $script:BtnAppUpdate.IsEnabled = $false
         return
     }
     $script:BtnAppUpdate.IsEnabled = $true
     if ($script:PendingRestartVersion) {
-        $script:BtnAppUpdate.Content = '重启到 v' + $script:PendingRestartVersion
+        $script:BtnAppUpdate.Content = '⟳ 重启到 v' + $script:PendingRestartVersion
         $script:BtnAppUpdate.Style = $script:Window.FindResource('PrimaryButton')
         return
     }
     if ($script:LatestRelease -and (Compare-AppVersion $script:LatestRelease.tag_name $current) -gt 0) {
-        $script:BtnAppUpdate.Content = '升级到 ' + $script:LatestRelease.tag_name
+        $script:BtnAppUpdate.Content = '↑ 升级到 ' + $script:LatestRelease.tag_name
         $script:BtnAppUpdate.Style = $script:Window.FindResource('PrimaryButton')
     } else {
-        $script:BtnAppUpdate.Content = '检查 APP 更新'
+        $script:BtnAppUpdate.Content = '↑ 检查 APP 更新'
         $script:BtnAppUpdate.Style = $script:Window.FindResource('SecondaryButton')
     }
 }
@@ -2096,15 +2115,30 @@ function Refresh-InstanceList {
     $selected = $null
     if ($script:LstInstances.SelectedItem) { $selected = $script:LstInstances.SelectedItem.Name }
 
+    $isDark = ($script:Theme -eq 'dark')
     $rows = @()
     foreach ($inst in (Get-Instances)) {
         $status = '已停止'
-        $statusColor = '#94A3B8'
+        $statusColor = if ($isDark) { '#94A3B8' } else { '#64748B' }
+        $statusBg    = if ($isDark) { '#252E3F' } else { '#F1F5F9' }
+        $statusPulse = $false
         $r = $script:Running[$inst.name]
         if ($r) {
-            if ($r.Process.HasExited) { $status = '已退出'; $statusColor = '#DC2626' }
-            elseif ($r.Ready) { $status = '运行中'; $statusColor = '#16A34A' }
-            else { $status = '启动中'; $statusColor = '#2563EB' }
+            if ($r.Process.HasExited) {
+                $status = '已退出'
+                $statusColor = if ($isDark) { '#F87171' } else { '#DC2626' }
+                $statusBg    = if ($isDark) { '#3B1E24' } else { '#FEE2E2' }
+            } elseif ($r.Ready) {
+                $status = '运行中'
+                $statusColor = if ($isDark) { '#4ADE80' } else { '#16A34A' }
+                $statusBg    = if ($isDark) { '#163326' } else { '#DCFCE7' }
+                $statusPulse = $true
+            } else {
+                $status = '启动中'
+                $statusColor = if ($isDark) { '#60A5FA' } else { '#2563EB' }
+                $statusBg    = if ($isDark) { '#1B2E4B' } else { '#DBEAFE' }
+                $statusPulse = $true
+            }
         }
         $verLabel = if ($inst.source) { '源码 ' + $inst.dshVersion } else { $inst.dshVersion }
         $modeLabel = switch (Get-HomeMode $inst) {
@@ -2130,6 +2164,8 @@ function Refresh-InstanceList {
             Port        = $inst.port
             Status      = $status
             StatusColor = $statusColor
+            StatusBg    = $statusBg
+            StatusPulse = $statusPulse
             Home        = $homePath
             Tooltip     = $tip
         }
@@ -3382,10 +3418,13 @@ if (Test-Path $iconFile) {
         $iconBytes = [System.IO.File]::ReadAllBytes($iconFile)
         $iconStream = [System.IO.MemoryStream]::new($iconBytes)
         # OnLoad：立刻解码完，之后关掉流也不会影响渲染（默认是延迟解码，关流后会抛 disposed object）
-        $window.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create(
+        $brandImg = [System.Windows.Media.Imaging.BitmapFrame]::Create(
             $iconStream,
             [System.Windows.Media.Imaging.BitmapCreateOptions]::None,
             [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
+        $window.Icon = $brandImg
+        $imgBrand = $window.FindName('imgBrandIcon')
+        if ($imgBrand) { $imgBrand.Source = $brandImg }
         $iconStream.Dispose()
     } catch { }
 }
@@ -3421,8 +3460,14 @@ $script:LogCollapsed  = $false
 $script:LastLogHeight = 175
 
 $script:CurrentPage   = 'instances'
+$script:RootGrid      = $window.FindName('rootGrid')
+$script:XfRoot        = $window.FindName('xfRoot')
+$script:XfInstances   = $window.FindName('xfInstances')
+$script:XfVersions    = $window.FindName('xfVersions')
+$script:XfSettings    = $window.FindName('xfSettings')
 
 function Switch-Page ([string]$page) {
+    $changed = ($script:CurrentPage -ne $page)
     $script:CurrentPage = $page
     $script:PageInstances.Visibility = if ($page -eq 'instances') { 'Visible' } else { 'Collapsed' }
     $script:PageVersions.Visibility  = if ($page -eq 'versions')  { 'Visible' } else { 'Collapsed' }
@@ -3432,7 +3477,18 @@ function Switch-Page ([string]$page) {
     if ($script:NavSettings.IsChecked  -ne ($page -eq 'settings'))  { $script:NavSettings.IsChecked  = ($page -eq 'settings') }
     if ($page -eq 'versions') { Refresh-VersionList }
     if ($page -eq 'settings') { Refresh-NodeList }
+    if ($changed) {
+        switch ($page) {
+            'instances' { Invoke-FadeSlideAnimation $script:PageInstances $script:XfInstances 8 190 }
+            'versions'  { Invoke-FadeSlideAnimation $script:PageVersions  $script:XfVersions  8 190 }
+            'settings'  { Invoke-FadeSlideAnimation $script:PageSettings  $script:XfSettings  8 190 }
+        }
+    }
 }
+
+$window.Add_Loaded({
+    Invoke-FadeSlideAnimation $script:RootGrid $script:XfRoot 10 240
+})
 
 $window.FindName('txtInstallRootPath').Text = $script:Root
 $window.FindName('txtDataRootPath').Text = $script:DataRoot
@@ -3957,6 +4013,7 @@ $script:BtnToggleLog.Add_Click({
         $script:RowSplitter.Height = [System.Windows.GridLength]::new(10)
         $script:LogCard.Visibility = 'Visible'
         $script:LogSplitter.Visibility = 'Visible'
+        Invoke-FadeSlideAnimation $script:LogCard $null 0 180
         $script:BtnToggleLog.Content = '收起'
         $script:LogCollapsed = $false
     }
