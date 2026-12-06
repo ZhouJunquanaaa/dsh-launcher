@@ -194,6 +194,78 @@
       </Setter>
     </Style>
 
+    <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+      <Setter Property="Background" Value="{DynamicResource DangerBrush}"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="0"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="{DynamicResource DangerHoverBrush}"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Trigger.EnterActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.96" Duration="0:0:0.07"/>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.96" Duration="0:0:0.07"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.EnterActions>
+                <Trigger.ExitActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1.0" Duration="0:0:0.12"/>
+                      <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1.0" Duration="0:0:0.12"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.ExitActions>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="DialogCloseButton" TargetType="Button">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="{DynamicResource MutedBrush}"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Width" Value="30"/>
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="{DynamicResource DangerSoftBrush}"/>
+                <Setter Property="Foreground" Value="{DynamicResource DangerBrush}"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bd" Property="Opacity" Value="0.78"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
     <Style x:Key="GhostButton" TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
       <Setter Property="Background" Value="Transparent"/>
       <Setter Property="BorderBrush" Value="Transparent"/>
@@ -416,12 +488,262 @@
       </Setter>
     </Style>
 
+    <!-- 现代圆角输入框 -->
     <Style TargetType="TextBox">
-      <Setter Property="Background" Value="{DynamicResource LogBrush}"/>
-      <Setter Property="Foreground" Value="{DynamicResource LogTextBrush}"/>
-      <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
-      <Setter Property="Padding" Value="10,8"/>
+      <Setter Property="Background" Value="{DynamicResource InputBrush}"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource ButtonBorderBrush}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="10,7"/>
       <Setter Property="CaretBrush" Value="{DynamicResource TextBrush}"/>
+      <Setter Property="SelectionBrush" Value="{DynamicResource AccentBrush}"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="8" SnapsToDevicePixels="True">
+              <ScrollViewer x:Name="PART_ContentHost" Margin="0" VerticalAlignment="Stretch" Focusable="False"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource BorderStrongBrush}"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Opacity" Value="0.5"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- 现代圆角复选框 -->
+    <Style TargetType="CheckBox">
+      <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Top" Background="Transparent">
+              <Border x:Name="box" Width="17" Height="17" CornerRadius="5" Margin="0,1,9,0"
+                      VerticalAlignment="Top"
+                      Background="{DynamicResource InputBrush}"
+                      BorderBrush="{DynamicResource BorderStrongBrush}" BorderThickness="1.3">
+                <Path x:Name="checkMark" Data="M 2.5 6.5 L 5.8 9.8 L 11.5 3.2"
+                      Stroke="#FFFFFF" StrokeThickness="2" StrokeStartLineCap="Round"
+                      StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                      HorizontalAlignment="Center" VerticalAlignment="Center"
+                      Visibility="Collapsed"/>
+              </Border>
+              <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="False"/>
+            </StackPanel>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="box" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="box" Property="Background" Value="{DynamicResource AccentBrush}"/>
+                <Setter TargetName="box" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                <Setter TargetName="checkMark" Property="Visibility" Value="Visible"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- 现代圆角提示气泡 -->
+    <Style TargetType="ToolTip">
+      <Setter Property="OverridesDefaultStyle" Value="True"/>
+      <Setter Property="HasDropShadow" Value="False"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ToolTip">
+            <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                    BorderThickness="1" CornerRadius="8" Padding="10,6" Margin="4,4,8,8"
+                    Effect="{StaticResource PopupShadow}">
+              <ContentPresenter/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- 现代圆角右键菜单与子菜单 -->
+    <Style x:Key="{x:Static MenuItem.SeparatorStyleKey}" TargetType="Separator">
+      <Setter Property="OverridesDefaultStyle" Value="True"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Separator">
+            <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="10,5"/>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="ContextMenu">
+      <Setter Property="OverridesDefaultStyle" Value="True"/>
+      <Setter Property="HasDropShadow" Value="False"/>
+      <Setter Property="SnapsToDevicePixels" Value="True"/>
+      <Setter Property="FontFamily" Value="Microsoft YaHei UI"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ContextMenu">
+            <Border x:Name="menuBorder" MinWidth="215"
+                    Background="{DynamicResource PanelBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
+                    BorderThickness="1" CornerRadius="12" Padding="5,6" Margin="6,4,12,12"
+                    Effect="{StaticResource PopupShadow}" RenderTransformOrigin="0.5,0">
+              <Border.RenderTransform>
+                <TranslateTransform x:Name="menuSlide" Y="0"/>
+              </Border.RenderTransform>
+              <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <EventTrigger RoutedEvent="ContextMenu.Opened">
+                <BeginStoryboard>
+                  <Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="menuBorder" Storyboard.TargetProperty="Opacity"
+                                     From="0" To="1" Duration="0:0:0.14">
+                      <DoubleAnimation.EasingFunction>
+                        <CubicEase EasingMode="EaseOut"/>
+                      </DoubleAnimation.EasingFunction>
+                    </DoubleAnimation>
+                    <DoubleAnimation Storyboard.TargetName="menuSlide" Storyboard.TargetProperty="Y"
+                                     From="-5" To="0" Duration="0:0:0.15">
+                      <DoubleAnimation.EasingFunction>
+                        <CubicEase EasingMode="EaseOut"/>
+                      </DoubleAnimation.EasingFunction>
+                    </DoubleAnimation>
+                  </Storyboard>
+                </BeginStoryboard>
+              </EventTrigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="MenuItem">
+      <Setter Property="OverridesDefaultStyle" Value="True"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FontFamily" Value="Microsoft YaHei UI"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="MenuItem">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    CornerRadius="8" Padding="10,8" Margin="1,1" SnapsToDevicePixels="True">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="22"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Grid Grid.Column="0" VerticalAlignment="Center" HorizontalAlignment="Left">
+                  <TextBlock x:Name="glyphIcon" Text="{TemplateBinding Tag}"
+                             Foreground="{DynamicResource MutedBrush}" FontSize="12.5"
+                             HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  <Path x:Name="checkMark" Data="M 1 5 L 4.3 8.4 L 10.5 1.6"
+                        Stroke="{DynamicResource AccentBrush}" StrokeThickness="1.9"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                        VerticalAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed"/>
+                </Grid>
+                <ContentPresenter Grid.Column="1" ContentSource="Header" VerticalAlignment="Center"
+                                  RecognizesAccessKey="False" Margin="2,0,10,0"/>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="checkMark" Property="Visibility" Value="Visible"/>
+                <Setter TargetName="glyphIcon" Property="Visibility" Value="Collapsed"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+                <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+              </Trigger>
+              <Trigger Property="IsHighlighted" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ButtonHoverBrush}"/>
+                <Setter TargetName="glyphIcon" Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="bd" Property="Opacity" Value="0.4"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="Role" Value="SubmenuHeader">
+          <Setter Property="Template">
+            <Setter.Value>
+              <ControlTemplate TargetType="MenuItem">
+                <Grid SnapsToDevicePixels="True">
+                  <Border x:Name="bd" Background="{TemplateBinding Background}"
+                          CornerRadius="8" Padding="10,8" Margin="1,1">
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="22"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="18"/>
+                      </Grid.ColumnDefinitions>
+                      <TextBlock x:Name="glyphIcon" Grid.Column="0" Text="{TemplateBinding Tag}"
+                                 Foreground="{DynamicResource MutedBrush}" FontSize="12.5"
+                                 HorizontalAlignment="Left" VerticalAlignment="Center"/>
+                      <ContentPresenter Grid.Column="1" ContentSource="Header" VerticalAlignment="Center"
+                                        RecognizesAccessKey="False" Margin="2,0,12,0"/>
+                      <Path x:Name="subArrow" Grid.Column="2" Data="M 0 0 L 4.5 4.5 L 0 9"
+                            Stroke="{DynamicResource MutedBrush}" StrokeThickness="1.5"
+                            StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                            HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                    </Grid>
+                  </Border>
+                  <Popup x:Name="PART_Popup" Placement="Right" HorizontalOffset="0" VerticalOffset="-7"
+                         IsOpen="{TemplateBinding IsSubmenuOpen}" AllowsTransparency="True"
+                         Focusable="False" PopupAnimation="Fade">
+                    <Border MinWidth="220"
+                            Background="{DynamicResource PanelBrush}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1" CornerRadius="12" Padding="5,6" Margin="4,4,12,12"
+                            Effect="{StaticResource PopupShadow}">
+                      <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                    </Border>
+                  </Popup>
+                </Grid>
+                <ControlTemplate.Triggers>
+                  <Trigger Property="IsHighlighted" Value="True">
+                    <Setter TargetName="bd" Property="Background" Value="{DynamicResource ButtonHoverBrush}"/>
+                    <Setter TargetName="glyphIcon" Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                    <Setter TargetName="subArrow" Property="Stroke" Value="{DynamicResource AccentBrush}"/>
+                  </Trigger>
+                  <Trigger Property="IsSubmenuOpen" Value="True">
+                    <Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentSoftBrush}"/>
+                    <Setter TargetName="glyphIcon" Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+                    <Setter TargetName="subArrow" Property="Stroke" Value="{DynamicResource AccentBrush}"/>
+                  </Trigger>
+                  <Trigger Property="IsEnabled" Value="False">
+                    <Setter TargetName="bd" Property="Opacity" Value="0.4"/>
+                  </Trigger>
+                </ControlTemplate.Triggers>
+              </ControlTemplate>
+            </Setter.Value>
+          </Setter>
+        </Trigger>
+      </Style.Triggers>
     </Style>
 
     <Style TargetType="TextBlock">
@@ -441,7 +763,8 @@
     </Style>
   </Window.Resources>
 
-  <Grid x:Name="rootGrid" Margin="16">
+  <Grid>
+    <Grid x:Name="rootGrid" Margin="16">
     <Grid.RenderTransform>
       <TranslateTransform x:Name="xfRoot" Y="0"/>
     </Grid.RenderTransform>
@@ -569,17 +892,21 @@
             </ListView.ItemContainerStyle>
             <ListView.ContextMenu>
               <ContextMenu x:Name="ctxInstances">
-                <MenuItem x:Name="menuEditPort" Header="修改端口…"/>
-                <MenuItem x:Name="menuNodeVersion" Header="Node 版本"/>
-                <MenuItem x:Name="menuMigratePlugins" Header="迁移插件到其他实例…"/>
-                <MenuItem x:Name="menuSyncDesktopModels" Header="从桌面端同步模型配置…"/>
-                <MenuItem Header="配置来源">
+                <MenuItem x:Name="menuStartStop" Header="启动实例" Tag="▶"/>
+                <MenuItem x:Name="menuOpenWeb" Header="打开网页" Tag="↗"/>
+                <Separator/>
+                <MenuItem x:Name="menuEditPort" Header="修改端口…" Tag="✎"/>
+                <MenuItem x:Name="menuNodeVersion" Header="Node 版本" Tag="◈"/>
+                <MenuItem x:Name="menuMigratePlugins" Header="迁移插件到其他实例…" Tag="⇄"/>
+                <MenuItem x:Name="menuSyncDesktopModels" Header="从桌面端同步模型配置…" Tag="⟳"/>
+                <MenuItem x:Name="menuConfigMode" Header="配置来源" Tag="⚙">
                   <MenuItem x:Name="menuModeHybrid" Header="桌面模型与工作区（插件独立·推荐）"/>
                   <MenuItem x:Name="menuModeOwn" Header="独立配置"/>
                   <MenuItem x:Name="menuModeWorkspaces" Header="共享工作区（配置各自独立）"/>
                   <MenuItem x:Name="menuModeDesktop" Header="完整桌面端配置（含插件共用 ~/.dsh）"/>
                 </MenuItem>
-                <MenuItem x:Name="menuOpenFolder" Header="打开实例目录"/>
+                <Separator/>
+                <MenuItem x:Name="menuOpenFolder" Header="打开实例目录" Tag="◫"/>
               </ContextMenu>
             </ListView.ContextMenu>
             <ListView.View>
@@ -889,8 +1216,14 @@
     <Border x:Name="logCard" Grid.Row="4" Style="{StaticResource CardStyle}" Padding="2">
       <TextBox x:Name="txtLog" IsReadOnly="True" BorderThickness="0" Background="Transparent"
                Foreground="{DynamicResource LogTextBrush}" FontFamily="Consolas" FontSize="12"
+               VerticalContentAlignment="Top"
                VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                TextWrapping="NoWrap" AcceptsReturn="True"/>
     </Border>
+    </Grid>
+
+    <!-- 弹窗弹出时的半透明遮罩层 -->
+    <Border x:Name="modalOverlay" Background="{DynamicResource OverlayBrush}"
+            Visibility="Collapsed" Opacity="0" IsHitTestVisible="False"/>
   </Grid>
 </Window>

@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+﻿#Requires -Version 5.1
 <#
     dsh-luncher（GUI）
     - 为每个实例维护独立的 DSH_HOME，互不污染配置/会话/凭证
@@ -12,8 +12,9 @@ $ErrorActionPreference = 'Stop'
 
 # 必须在加载 WPF 之前设 AppUserModelID：WPF 一加载就会建隐藏窗口，
 # 之后进程的 AUMID 就锁定成 pwsh 的了，任务栏会一直显示 PowerShell 图标
-try {
-    Add-Type -TypeDefinition @'
+if (-not ('DshTaskbar' -as [type])) {
+    try {
+        Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -77,7 +78,8 @@ public static class DshTaskbar {
     }
 }
 '@ -ErrorAction Stop
-} catch { }
+    } catch { }
+}
 
 if (-not ('DshFsHelper' -as [type])) {
     try {
@@ -119,23 +121,19 @@ public static class DshFsHelper {
                     if (Directory.Exists(np) && !IsReparsePoint(np)) stack.Push(np);
                 } catch { }
             }
-            var opts = new EnumerationOptions {
-                IgnoreInaccessible = true,
-                RecurseSubdirectories = false,
-                AttributesToSkip = 0
-            };
             while (stack.Count > 0) {
                 if (token.IsCancellationRequested) return total;
                 string cur = stack.Pop();
                 try {
-                    foreach (var fi in new DirectoryInfo(cur).EnumerateFileSystemInfos("*", opts)) {
+                    foreach (var fi in new DirectoryInfo(cur).EnumerateFileSystemInfos()) {
                         if (token.IsCancellationRequested) return total;
                         try {
                             if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                             if ((fi.Attributes & FileAttributes.Directory) != 0) {
                                 stack.Push(NormalizeLongPath(fi.FullName));
-                            } else if (fi is FileInfo file) {
-                                total += file.Length;
+                            } else {
+                                FileInfo file = fi as FileInfo;
+                                if (file != null) total += file.Length;
                             }
                         } catch { }
                     }
@@ -169,12 +167,7 @@ public static class DshFsHelper {
             return;
         }
         ClearReadOnly(np, true);
-        var opts = new EnumerationOptions {
-            IgnoreInaccessible = true,
-            RecurseSubdirectories = false,
-            AttributesToSkip = 0
-        };
-        foreach (var entry in new DirectoryInfo(np).EnumerateFileSystemInfos("*", opts)) {
+        foreach (var entry in new DirectoryInfo(np).EnumerateFileSystemInfos()) {
             string child = NormalizeLongPath(entry.FullName);
             bool isDir = (entry.Attributes & FileAttributes.Directory) != 0;
             bool isReparse = (entry.Attributes & FileAttributes.ReparsePoint) != 0;
@@ -219,9 +212,56 @@ public static class DshFsHelper {
     } catch { }
 }
 
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Net.Http, System.IO.Compression.FileSystem
+try {
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+} catch { }
 
-$script:Root = $PSScriptRoot
+function Write-Utf8NoBom ([string]$path, [string]$text) {
+    $parent = Split-Path $path -Parent
+    if ($parent -and -not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    [System.IO.File]::WriteAllText($path, $text, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Start-ChildProcessWithLog (
+    [string]$FilePath,
+    [string[]]$ArgumentList,
+    [string]$WorkingDirectory = '',
+    [hashtable]$Environment = @{},
+    [string]$OutLog = '',
+    [string]$ErrLog = ''
+) {
+    if ('DshProcessHelper' -as [type]) {
+        $keys = [System.Collections.Generic.List[string]]::new()
+        $vals = [System.Collections.Generic.List[string]]::new()
+        if ($Environment) {
+            foreach ($k in $Environment.Keys) {
+                $keys.Add([string]$k)
+                $vals.Add([string]$Environment[$k])
+            }
+        }
+        return [DshProcessHelper]::StartWithLog($FilePath, $ArgumentList, $WorkingDirectory, $keys.ToArray(), $vals.ToArray(), $OutLog, $ErrLog)
+    }
+    $spArgs = @{
+        FilePath               = $FilePath
+        ArgumentList           = $ArgumentList
+        RedirectStandardOutput = $OutLog
+        RedirectStandardError  = $ErrLog
+        WindowStyle            = 'Hidden'
+        PassThru               = $true
+        Environment            = $Environment
+    }
+    if ($WorkingDirectory -and (Test-Path $WorkingDirectory)) { $spArgs.WorkingDirectory = $WorkingDirectory }
+    return (Start-Process @spArgs)
+}
+
+$script:Root = if ($PSScriptRoot) {
+    $PSScriptRoot
+} elseif ($global:DSH_LAUNCHER_ROOT) {
+    $global:DSH_LAUNCHER_ROOT
+} else {
+    [System.AppDomain]::CurrentDomain.BaseDirectory.TrimEnd('\')
+}
 
 # 数据目录：安装器写下的 data-dir.txt 优先；没有就放在程序旁边（便携模式）
 $dataFile = Join-Path $script:Root 'data-dir.txt'
@@ -338,7 +378,7 @@ function Save-Config {
     try {
         $dir = Split-Path $script:SettingsPath -Parent
         if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        $script:Cfg | ConvertTo-Json -Depth 10 | Set-Content -Path $script:SettingsPath -Encoding utf8
+        Write-Utf8NoBom $script:SettingsPath ($script:Cfg | ConvertTo-Json -Depth 10)
     } catch {
         Write-Crash 'Save-Config' $_
         throw
@@ -401,7 +441,7 @@ function Merge-WorkspaceFile ([string]$source, [string]$target) {
                 $base.global.workspaceIds = @($base.global.workspaceIds) + $prop.Name
             }
         }
-        $base | ConvertTo-Json -Depth 20 | Set-Content $target -Encoding utf8
+        Write-Utf8NoBom $target ($base | ConvertTo-Json -Depth 20)
     } catch {
         Copy-Item $source $target -Force
     }
@@ -431,9 +471,8 @@ function Link-SharedDirectory ([string]$link, [string]$target, [string]$seedFrom
         if ($item -and $item.LinkType) {
             $curTarget = ''
             try {
-                $di = [System.IO.DirectoryInfo]::new($link)
-                $rt = $di.ResolveLinkTarget($true)
-                if ($rt) { $curTarget = [System.IO.Path]::GetFullPath($rt.FullName).TrimEnd('\').ToLowerInvariant() }
+                $rp = Resolve-RealFilePath $link
+                if ($rp) { $curTarget = [System.IO.Path]::GetFullPath($rp).TrimEnd('\').ToLowerInvariant() }
             } catch { }
             if ($curTarget -eq $normTarget) { return }
             # 指向旧目标的 junction：安全解绑再重连到新目标，不删旧目标数据
@@ -608,8 +647,8 @@ function Enable-WorkspaceSharing ([string]$homePath) {
         if ($item -and $item.LinkType) {
             $curTarget = ''
             try {
-                $rt = ([System.IO.DirectoryInfo]::new($link)).ResolveLinkTarget($true)
-                if ($rt) { $curTarget = [System.IO.Path]::GetFullPath($rt.FullName).TrimEnd('\').ToLowerInvariant() }
+                $rp = Resolve-RealFilePath $link
+                if ($rp) { $curTarget = [System.IO.Path]::GetFullPath($rp).TrimEnd('\').ToLowerInvariant() }
             } catch { }
             if ($curTarget -eq $normShared) { $alreadyLinked = $true }
             else { Unlink-DirectoryJunction $link }
@@ -654,7 +693,7 @@ function Save-Instance ($inst) {
     if ($inst.PSObject.Properties['nodePath'] -and $inst.nodePath) { $payload.nodePath = [string]$inst.nodePath }
     $mode = Get-HomeMode $inst
     if ($mode -ne 'own') { $payload.homeMode = $mode }
-    $payload | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $dir 'instance.json') -Encoding utf8
+    Write-Utf8NoBom (Join-Path $dir 'instance.json') ($payload | ConvertTo-Json -Depth 5)
     return $dir
 }
 
@@ -670,23 +709,21 @@ function Remove-InstanceDir ($inst) {
 function Resolve-RealFilePath ([string]$path) {
     if (-not $path) { return '' }
     try {
+        if (('DshFsHelper' -as [type]) -and [DshFsHelper].GetMethod('GetRealPath')) {
+            return [DshFsHelper]::GetRealPath($path)
+        }
         $full = [System.IO.Path]::GetFullPath($path)
-        $fi = [System.IO.FileInfo]::new($full)
-        $fileTarget = $fi.ResolveLinkTarget($true)
-        if ($fileTarget) { $full = $fileTarget.FullName }
-
-        # 解析路径上可能存在的 junction / symlink（例如 fnm aliases\default、nvm symlink、scoop current）
+        # 兼容未编译 DshFsHelper.GetRealPath 的独立脚本运行场景
         $parts = New-Object System.Collections.Generic.List[string]
-        $cur = Split-Path $full -Parent
-        $parts.Add((Split-Path $full -Leaf))
+        $cur = $full
         $depth = 0
-        while ($cur -and $depth -lt 10) {
+        while ($cur -and $depth -lt 12) {
             $depth++
-            $di = [System.IO.DirectoryInfo]::new($cur)
-            if ($di.Exists) {
-                $target = $di.ResolveLinkTarget($true)
-                if ($target) {
-                    $resolved = $target.FullName
+            $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+            if ($item -and $item.LinkType -and $item.Target) {
+                $t = @($item.Target)[0]
+                if ($t) {
+                    $resolved = $t
                     for ($i = $parts.Count - 1; $i -ge 0; $i--) {
                         $resolved = Join-Path $resolved $parts[$i]
                     }
@@ -729,8 +766,17 @@ function Get-NodeExeInfo ([string]$exePath, [switch]$AllowExecFallback) {
 
     if (-not $AllowExecFallback) { return $null }
     try {
-        $out = & $exePath -v 2>$null | Select-Object -First 1
-        if ($out -and ("$out".Trim() -match '^v?(\d+\.\d+\.\d+)')) {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $exePath
+        $psi.Arguments = '-v'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $out = $p.StandardOutput.ReadToEnd()
+        $p.WaitForExit(3000) | Out-Null
+        if ($out -and ($out.Trim() -match '^v?(\d+\.\d+\.\d+)')) {
             $ver = 'v' + $Matches[1]
             return [pscustomobject]@{
                 Version = $ver
@@ -861,10 +907,6 @@ function Find-NodeInstallations {
     $pathNodes = @()
     foreach ($cmd in @(Get-Command node -All -CommandType Application -ErrorAction SilentlyContinue)) {
         if ($cmd.Source) { $pathNodes += $cmd.Source }
-    }
-    foreach ($line in @(where.exe node 2>$null)) {
-        $p = "$line".Trim()
-        if ($p) { $pathNodes += $p }
     }
     $firstPathMarked = $false
     foreach ($p in ($pathNodes | Select-Object -Unique)) {
@@ -1059,7 +1101,7 @@ function Select-NodeExeDialog {
     $picked = $dlg.FileName
     $info = Get-NodeExeInfo $picked -AllowExecFallback
     if (-not $info) {
-        [System.Windows.MessageBox]::Show('所选文件无法识别为有效的 Node.js：' + [Environment]::NewLine + $picked, '选择 Node') | Out-Null
+        Show-MessageDialog ('所选文件无法识别为有效的 Node.js：' + [Environment]::NewLine + $picked) '选择 Node' 'OK' 'Warning' | Out-Null
         return $null
     }
     return (Resolve-RealFilePath $picked)
@@ -1111,12 +1153,412 @@ function Set-Theme ([string]$name) {
     $dictionary = New-ThemeDictionary $name
     $script:Window.Resources.MergedDictionaries.Clear()
     $script:Window.Resources.MergedDictionaries.Add($dictionary)
+    $ctx = $script:Window.FindName('ctxInstances')
+    if ($ctx) {
+        $ctx.Resources.MergedDictionaries.Clear()
+        $ctx.Resources.MergedDictionaries.Add((New-ThemeDictionary $name))
+    }
     $script:Theme = $name
     $button = $script:Window.FindName('btnTheme')
     if ($button) { $button.Content = if ($name -eq 'light') { '☾ 深色' } else { '☀ 浅色' } }
     $btnSettings = $script:Window.FindName('btnThemeSettings')
     if ($btnSettings) { $btnSettings.Content = if ($name -eq 'light') { '切换为深色主题' } else { '切换为浅色主题' } }
     if ($script:LstInstances -and $script:LstInstances.ItemsSource) { Refresh-InstanceList }
+}
+
+$script:ModalDepth = 0
+$script:ModalOwnerStack = [System.Collections.Generic.List[object]]::new()
+
+function Set-ModalOverlay ([bool]$show) {
+    if (-not $script:Window) { return }
+    $overlay = $script:Window.FindName('modalOverlay')
+    if (-not $overlay) { return }
+    try {
+        if ($show) {
+            $script:ModalDepth++
+            if ($script:ModalDepth -eq 1) {
+                $overlay.Visibility = [System.Windows.Visibility]::Visible
+                $anim = [System.Windows.Media.Animation.DoubleAnimation]::new(0.0, 1.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(140)))
+                $overlay.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $anim)
+            }
+        } else {
+            $script:ModalDepth = [Math]::Max(0, $script:ModalDepth - 1)
+            if ($script:ModalDepth -eq 0) {
+                $overlay.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+                $overlay.Opacity = 0
+                $overlay.Visibility = [System.Windows.Visibility]::Collapsed
+            }
+        }
+    } catch { }
+}
+
+function Get-ModalOwnerWindow {
+    if ($script:ModalOwnerStack.Count -gt 0) {
+        for ($i = $script:ModalOwnerStack.Count - 1; $i -ge 0; $i--) {
+            $w = $script:ModalOwnerStack[$i]
+            if ($w -and $w.IsVisible) { return $w }
+        }
+    }
+    if ($script:Window -and $script:Window.IsVisible) { return $script:Window }
+    return $null
+}
+
+function New-StyledDialog (
+    [string]$Title,
+    [string]$Subtitle = '',
+    [string]$Glyph = 'ℹ',
+    [string]$Tone = 'Accent',
+    [double]$Width = 460,
+    [bool]$HeaderDivider = $true,
+    [bool]$ShowCloseButton = $true
+) {
+    $dlg = [System.Windows.Window]::new()
+    $dlg.Title = $Title
+    $dlg.Width = $Width + 32
+    $dlg.SizeToContent = 'Height'
+    $dlg.ResizeMode = 'NoResize'
+    $dlg.WindowStyle = 'None'
+    $dlg.AllowsTransparency = $true
+    $dlg.Background = [System.Windows.Media.Brushes]::Transparent
+    $dlg.ShowInTaskbar = $false
+    $dlg.FontFamily = [System.Windows.Media.FontFamily]::new('Microsoft YaHei UI')
+    $dlg.FontSize = 13
+    [System.Windows.Media.TextOptions]::SetTextFormattingMode($dlg, [System.Windows.Media.TextFormattingMode]::Ideal)
+    $dlg.UseLayoutRounding = $true
+    $dlg.SnapsToDevicePixels = $true
+
+    $owner = Get-ModalOwnerWindow
+    if ($owner) {
+        $dlg.Owner = $owner
+        $dlg.WindowStartupLocation = 'CenterOwner'
+    } else {
+        $dlg.WindowStartupLocation = 'CenterScreen'
+    }
+
+    if ($script:Window -and $script:Window.Resources) {
+        $dlg.Resources.MergedDictionaries.Add($script:Window.Resources)
+    }
+    $dlg.Resources.MergedDictionaries.Add((New-ThemeDictionary $script:Theme))
+    $dlg.SetResourceReference([System.Windows.Window]::ForegroundProperty, 'TextBrush')
+
+    # 外层留出阴影边距，并挂载弹性入场动效变换
+    $outer = [System.Windows.Controls.Grid]::new()
+    $outer.Margin = [System.Windows.Thickness]::new(16)
+    $outer.RenderTransformOrigin = [System.Windows.Point]::new(0.5, 0.5)
+    $scaleTf = [System.Windows.Media.ScaleTransform]::new(1.0, 1.0)
+    $transTf = [System.Windows.Media.TranslateTransform]::new(0.0, 0.0)
+    $tfGroup = [System.Windows.Media.TransformGroup]::new()
+    $tfGroup.Children.Add($scaleTf)
+    $tfGroup.Children.Add($transTf)
+    $outer.RenderTransform = $tfGroup
+
+    $card = [System.Windows.Controls.Border]::new()
+    $card.CornerRadius = [System.Windows.CornerRadius]::new(14)
+    $card.BorderThickness = [System.Windows.Thickness]::new(1)
+    $card.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'PanelBrush')
+    $card.SetResourceReference([System.Windows.Controls.Border]::BorderBrushProperty, 'BorderBrush')
+
+    $shadow = [System.Windows.Media.Effects.DropShadowEffect]::new()
+    $shadow.BlurRadius = 26
+    $shadow.ShadowDepth = 6
+    $shadow.Direction = 270
+    $shadow.Color = [System.Windows.Media.Color]::FromRgb(15, 23, 42)
+    $shadow.Opacity = if ($script:Theme -eq 'dark') { 0.55 } else { 0.20 }
+    $card.Effect = $shadow
+
+    $layout = [System.Windows.Controls.Grid]::new()
+    $r0 = [System.Windows.Controls.RowDefinition]::new(); $r0.Height = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Auto)
+    $r1 = [System.Windows.Controls.RowDefinition]::new(); $r1.Height = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star)
+    $r2 = [System.Windows.Controls.RowDefinition]::new(); $r2.Height = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Auto)
+    $layout.RowDefinitions.Add($r0); $layout.RowDefinitions.Add($r1); $layout.RowDefinitions.Add($r2)
+
+    $toneBgKey = switch ($Tone) {
+        'Success' { 'SuccessSoftBrush' }
+        'Warning' { 'WarningSoftBrush' }
+        'Danger'  { 'DangerSoftBrush' }
+        default   { 'AccentSoftBrush' }
+    }
+    $toneFgKey = switch ($Tone) {
+        'Success' { 'SuccessBrush' }
+        'Warning' { 'WarningBrush' }
+        'Danger'  { 'DangerBrush' }
+        default   { 'AccentBrush' }
+    }
+
+    # 顶部标题栏（支持按住拖动）
+    $headerBd = [System.Windows.Controls.Border]::new()
+    $headerBd.Background = [System.Windows.Media.Brushes]::Transparent
+    $headerBd.Padding = if ($HeaderDivider) { [System.Windows.Thickness]::new(20, 15, 14, 14) } else { [System.Windows.Thickness]::new(20, 18, 14, 4) }
+    if ($HeaderDivider) {
+        $headerBd.BorderThickness = [System.Windows.Thickness]::new(0, 0, 0, 1)
+        $headerBd.SetResourceReference([System.Windows.Controls.Border]::BorderBrushProperty, 'BorderBrush')
+    }
+    [System.Windows.Controls.Grid]::SetRow($headerBd, 0)
+
+    $headerGrid = [System.Windows.Controls.Grid]::new()
+    $hc0 = [System.Windows.Controls.ColumnDefinition]::new(); $hc0.Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Auto)
+    $hc1 = [System.Windows.Controls.ColumnDefinition]::new()
+    $hc2 = [System.Windows.Controls.ColumnDefinition]::new(); $hc2.Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Auto)
+    $headerGrid.ColumnDefinitions.Add($hc0); $headerGrid.ColumnDefinitions.Add($hc1); $headerGrid.ColumnDefinitions.Add($hc2)
+
+    $badge = [System.Windows.Controls.Border]::new()
+    $badge.Width = 34
+    $badge.Height = 34
+    $badge.CornerRadius = [System.Windows.CornerRadius]::new(10)
+    $badge.Margin = [System.Windows.Thickness]::new(0, 0, 12, 0)
+    $badge.VerticalAlignment = 'Center'
+    $badge.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, $toneBgKey)
+    $glyphTb = [System.Windows.Controls.TextBlock]::new()
+    $glyphTb.Text = $Glyph
+    $glyphTb.FontSize = 15
+    $glyphTb.FontWeight = 'SemiBold'
+    $glyphTb.HorizontalAlignment = 'Center'
+    $glyphTb.VerticalAlignment = 'Center'
+    $glyphTb.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, $toneFgKey)
+    $badge.Child = $glyphTb
+    [System.Windows.Controls.Grid]::SetColumn($badge, 0)
+    $headerGrid.Children.Add($badge) | Out-Null
+
+    $titleStack = [System.Windows.Controls.StackPanel]::new()
+    $titleStack.VerticalAlignment = 'Center'
+    $titleTb = [System.Windows.Controls.TextBlock]::new()
+    $titleTb.Text = $Title
+    $titleTb.FontSize = 15
+    $titleTb.FontWeight = 'SemiBold'
+    $titleTb.TextWrapping = 'Wrap'
+    $titleStack.Children.Add($titleTb) | Out-Null
+    if ($Subtitle) {
+        $subTb = [System.Windows.Controls.TextBlock]::new()
+        $subTb.Text = $Subtitle
+        $subTb.FontSize = 11.5
+        $subTb.Margin = [System.Windows.Thickness]::new(0, 2, 0, 0)
+        $subTb.TextWrapping = 'Wrap'
+        $subTb.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
+        $titleStack.Children.Add($subTb) | Out-Null
+    }
+    [System.Windows.Controls.Grid]::SetColumn($titleStack, 1)
+    $headerGrid.Children.Add($titleStack) | Out-Null
+
+    if ($ShowCloseButton) {
+        $btnClose = [System.Windows.Controls.Button]::new()
+        $btnClose.Content = '✕'
+        $btnClose.VerticalAlignment = 'Top'
+        $btnClose.Margin = [System.Windows.Thickness]::new(8, -2, 0, 0)
+        if ($script:Window -and $script:Window.TryFindResource('DialogCloseButton')) {
+            $btnClose.Style = $script:Window.FindResource('DialogCloseButton')
+        }
+        $btnClose.Add_Click({ $dlg.Close() }.GetNewClosure())
+        [System.Windows.Controls.Grid]::SetColumn($btnClose, 2)
+        $headerGrid.Children.Add($btnClose) | Out-Null
+    }
+
+    $headerBd.Child = $headerGrid
+    $headerBd.Add_MouseLeftButtonDown({
+        param($s, $e)
+        if ($e.ButtonState -eq [System.Windows.Input.MouseButtonState]::Pressed) {
+            try { $dlg.DragMove() } catch { }
+        }
+    }.GetNewClosure())
+    $layout.Children.Add($headerBd) | Out-Null
+
+    # 主内容区
+    $bodyHost = [System.Windows.Controls.Border]::new()
+    $bodyHost.Padding = if ($HeaderDivider) { [System.Windows.Thickness]::new(20, 16, 20, 18) } else { [System.Windows.Thickness]::new(20, 10, 20, 18) }
+    [System.Windows.Controls.Grid]::SetRow($bodyHost, 1)
+    $layout.Children.Add($bodyHost) | Out-Null
+
+    # 底部按钮栏
+    $footerBd = [System.Windows.Controls.Border]::new()
+    $footerBd.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'SubtlePanelBrush')
+    $footerBd.SetResourceReference([System.Windows.Controls.Border]::BorderBrushProperty, 'BorderBrush')
+    $footerBd.BorderThickness = [System.Windows.Thickness]::new(0, 1, 0, 0)
+    $footerBd.CornerRadius = [System.Windows.CornerRadius]::new(0, 0, 13, 13)
+    $footerBd.Padding = [System.Windows.Thickness]::new(20, 12, 20, 12)
+    [System.Windows.Controls.Grid]::SetRow($footerBd, 2)
+
+    $footerButtons = [System.Windows.Controls.StackPanel]::new()
+    $footerButtons.Orientation = 'Horizontal'
+    $footerButtons.HorizontalAlignment = 'Right'
+    $footerBd.Child = $footerButtons
+    $layout.Children.Add($footerBd) | Out-Null
+
+    $card.Child = $layout
+    $outer.Children.Add($card) | Out-Null
+    $dlg.Content = $outer
+
+    # 丝滑入场动效：微缩放 + 轻上浮 + 淡入
+    $dlg.Add_Loaded({
+        try {
+            $ease = [System.Windows.Media.Animation.CubicEase]::new()
+            $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+            $dur = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(175))
+
+            $aOp = [System.Windows.Media.Animation.DoubleAnimation]::new(0.0, 1.0, $dur); $aOp.EasingFunction = $ease
+            $aSx = [System.Windows.Media.Animation.DoubleAnimation]::new(0.955, 1.0, $dur); $aSx.EasingFunction = $ease
+            $aSy = [System.Windows.Media.Animation.DoubleAnimation]::new(0.955, 1.0, $dur); $aSy.EasingFunction = $ease
+            $aY  = [System.Windows.Media.Animation.DoubleAnimation]::new(8.0, 0.0, $dur); $aY.EasingFunction = $ease
+
+            $outer.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $aOp)
+            $scaleTf.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $aSx)
+            $scaleTf.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $aSy)
+            $transTf.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $aY)
+        } catch { }
+    }.GetNewClosure())
+
+    $dlg.Add_KeyDown({
+        param($s, $e)
+        if ($e.Key -eq [System.Windows.Input.Key]::Escape) {
+            $e.Handled = $true
+            $dlg.Close()
+        }
+    }.GetNewClosure())
+
+    $dlg.Add_Closed({
+        try { $dlg.Resources.MergedDictionaries.Clear() } catch { }
+    }.GetNewClosure())
+
+    return [pscustomobject]@{
+        Window        = $dlg
+        Body          = $bodyHost
+        FooterButtons = $footerButtons
+        Header        = $headerBd
+        Card          = $card
+    }
+}
+
+function Show-ModalDialog ($dlg) {
+    if (-not $dlg) { return }
+    Set-ModalOverlay $true
+    $script:ModalOwnerStack.Add($dlg)
+    try {
+        $dlg.ShowDialog() | Out-Null
+    } finally {
+        try { $script:ModalOwnerStack.Remove($dlg) | Out-Null } catch { }
+        Set-ModalOverlay $false
+    }
+}
+
+function Show-MessageDialog (
+    [string]$Message,
+    [string]$Title = '提示',
+    [string]$Buttons = 'OK',
+    [string]$Icon = 'Info',
+    [string]$PrimaryText = '',
+    [string]$SecondaryText = '',
+    [string]$CancelText = ''
+) {
+    if (-not $script:Window -or -not $script:Window.Resources) {
+        $mbBtn = switch ($Buttons) {
+            'YesNo'       { 'YesNo' }
+            'YesNoCancel' { 'YesNoCancel' }
+            default       { 'OK' }
+        }
+        $mbIcon = switch ($Icon) {
+            'Question' { 'Question' }
+            'Warning'  { 'Warning' }
+            'Danger'   { 'Warning' }
+            'Error'    { 'Error' }
+            default    { 'Information' }
+        }
+        return [string]([System.Windows.MessageBox]::Show($Message, $Title, $mbBtn, $mbIcon))
+    }
+
+    $glyph = switch ($Icon) {
+        'Question' { '?' }
+        'Warning'  { '!' }
+        'Danger'   { '!' }
+        'Error'    { '✕' }
+        'Success'  { '✓' }
+        default    { 'i' }
+    }
+    $tone = switch ($Icon) {
+        'Warning'  { 'Warning' }
+        'Danger'   { 'Danger' }
+        'Error'    { 'Danger' }
+        'Success'  { 'Success' }
+        default    { 'Accent' }
+    }
+
+    $shell = New-StyledDialog -Title $Title -Glyph $glyph -Tone $tone -Width 440 -HeaderDivider $false
+    $dlg = $shell.Window
+
+    $msgScroll = [System.Windows.Controls.ScrollViewer]::new()
+    $msgScroll.MaxHeight = 320
+    $msgScroll.VerticalScrollBarVisibility = 'Auto'
+    $msgTb = [System.Windows.Controls.TextBlock]::new()
+    $msgTb.Text = $Message
+    $msgTb.TextWrapping = 'Wrap'
+    $msgTb.LineHeight = 21
+    $msgTb.FontSize = 13
+    $msgTb.Margin = [System.Windows.Thickness]::new(46, 0, 4, 0)
+    $msgScroll.Content = $msgTb
+    $shell.Body.Child = $msgScroll
+
+    $state = @{ Answer = $(if ($Buttons -eq 'OK') { 'OK' } elseif ($Buttons -eq 'YesNoCancel') { 'Cancel' } else { 'No' }) }
+
+    $primaryStyleKey = if ($Icon -in @('Danger')) { 'DangerButton' } else { 'PrimaryButton' }
+    $primaryStyle = $script:Window.FindResource($primaryStyleKey)
+    $secondaryStyle = $script:Window.FindResource('SecondaryButton')
+
+    if ($Buttons -eq 'OK') {
+        $btnOk = [System.Windows.Controls.Button]::new()
+        $btnOk.Content = if ($PrimaryText) { $PrimaryText } else { '知道了' }
+        $btnOk.MinWidth = 88
+        $btnOk.Margin = [System.Windows.Thickness]::new(0)
+        $btnOk.IsDefault = $true
+        $btnOk.Style = $primaryStyle
+        $btnOk.Add_Click({ $state.Answer = 'OK'; $dlg.Close() }.GetNewClosure())
+        $shell.FooterButtons.Children.Add($btnOk) | Out-Null
+    } elseif ($Buttons -eq 'YesNo') {
+        $btnNo = [System.Windows.Controls.Button]::new()
+        $btnNo.Content = if ($SecondaryText) { $SecondaryText } else { '取消' }
+        $btnNo.MinWidth = 84
+        $btnNo.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
+        $btnNo.IsCancel = $true
+        $btnNo.Style = $secondaryStyle
+        $btnNo.Add_Click({ $state.Answer = 'No'; $dlg.Close() }.GetNewClosure())
+
+        $btnYes = [System.Windows.Controls.Button]::new()
+        $btnYes.Content = if ($PrimaryText) { $PrimaryText } else { '确定' }
+        $btnYes.MinWidth = 88
+        $btnYes.Margin = [System.Windows.Thickness]::new(0)
+        $btnYes.IsDefault = $true
+        $btnYes.Style = $primaryStyle
+        $btnYes.Add_Click({ $state.Answer = 'Yes'; $dlg.Close() }.GetNewClosure())
+
+        $shell.FooterButtons.Children.Add($btnNo) | Out-Null
+        $shell.FooterButtons.Children.Add($btnYes) | Out-Null
+    } elseif ($Buttons -eq 'YesNoCancel') {
+        $btnCancel = [System.Windows.Controls.Button]::new()
+        $btnCancel.Content = if ($CancelText) { $CancelText } else { '取消' }
+        $btnCancel.MinWidth = 78
+        $btnCancel.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
+        $btnCancel.IsCancel = $true
+        $btnCancel.Style = $secondaryStyle
+        $btnCancel.Add_Click({ $state.Answer = 'Cancel'; $dlg.Close() }.GetNewClosure())
+
+        $btnNo = [System.Windows.Controls.Button]::new()
+        $btnNo.Content = if ($SecondaryText) { $SecondaryText } else { '否' }
+        $btnNo.MinWidth = 84
+        $btnNo.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
+        $btnNo.Style = $secondaryStyle
+        $btnNo.Add_Click({ $state.Answer = 'No'; $dlg.Close() }.GetNewClosure())
+
+        $btnYes = [System.Windows.Controls.Button]::new()
+        $btnYes.Content = if ($PrimaryText) { $PrimaryText } else { '是' }
+        $btnYes.MinWidth = 88
+        $btnYes.Margin = [System.Windows.Thickness]::new(0)
+        $btnYes.IsDefault = $true
+        $btnYes.Style = $primaryStyle
+        $btnYes.Add_Click({ $state.Answer = 'Yes'; $dlg.Close() }.GetNewClosure())
+
+        $shell.FooterButtons.Children.Add($btnCancel) | Out-Null
+        $shell.FooterButtons.Children.Add($btnNo) | Out-Null
+        $shell.FooterButtons.Children.Add($btnYes) | Out-Null
+    }
+
+    Show-ModalDialog $dlg
+    return $state.Answer
 }
 
 function Invoke-LayoutMigration {
@@ -1142,7 +1584,7 @@ function Invoke-LayoutMigration {
         }
         if ($inst.bin) { $payload.bin = $inst.bin }
         if ($inst.source) { $payload.source = $inst.source }
-        $payload | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $dir 'instance.json') -Encoding utf8
+        Write-Utf8NoBom (Join-Path $dir 'instance.json') ($payload | ConvertTo-Json -Depth 5)
 
         $oldHome = $inst.dshHome
         if ($oldHome -and (Test-Path $oldHome)) {
@@ -1156,7 +1598,7 @@ function Invoke-LayoutMigration {
     $settings = New-DefaultConfig
     if ($legacy.PSObject.Properties['theme'] -and $legacy.theme) { $settings.theme = $legacy.theme }
     if ($legacy.PSObject.Properties['registry'] -and $legacy.registry) { $settings.registry = $legacy.registry }
-    $settings | ConvertTo-Json -Depth 5 | Set-Content $script:SettingsPath -Encoding utf8
+    Write-Utf8NoBom $script:SettingsPath ($settings | ConvertTo-Json -Depth 5)
 
     Rename-Item $script:LegacyConfig ($script:LegacyConfig + '.migrated') -Force -ErrorAction SilentlyContinue
 
@@ -1189,7 +1631,7 @@ function Invoke-DataMigration {
             '是否迁移到新的数据目录？' + [Environment]::NewLine + $script:DataRoot +
             [Environment]::NewLine + [Environment]::NewLine +
             '迁移会把已下载的版本和配置搬过去，可能需要几分钟。选「否」则从空目录开始，旧数据原样保留。'
-        $answer = [System.Windows.MessageBox]::Show($prompt, '迁移数据', 'YesNo', 'Question')
+        $answer = Show-MessageDialog $prompt '迁移数据' 'YesNo' 'Question' '立即迁移' '暂不迁移'
         if ($answer -ne 'Yes') { return }
 
         try {
@@ -1293,7 +1735,7 @@ function Step-AppUpdateCheck {
         $errMsg = if ($task.Exception -and $task.Exception.InnerException) { $task.Exception.InnerException.Message } else { '请求超时或被取消' }
         if (-not $silent) {
             Append-Log ('检查 APP 更新失败：' + $errMsg + [Environment]::NewLine)
-            [System.Windows.MessageBox]::Show('检查 APP 更新失败：' + $errMsg, '检查 APP 更新') | Out-Null
+            Show-MessageDialog ('检查 APP 更新失败：' + $errMsg) '检查 APP 更新' 'OK' 'Error' | Out-Null
         }
         return
     }
@@ -1305,7 +1747,7 @@ function Step-AppUpdateCheck {
     } catch {
         Update-AppVersionLabel
         if (-not $silent) {
-            [System.Windows.MessageBox]::Show('解析更新信息失败：' + $_.Exception.Message, '检查 APP 更新') | Out-Null
+            Show-MessageDialog ('解析更新信息失败：' + $_.Exception.Message) '检查 APP 更新' 'OK' 'Error' | Out-Null
         }
         return
     } finally {
@@ -1318,7 +1760,7 @@ function Step-AppUpdateCheck {
     if (-not $latest -or (Compare-AppVersion $latest $current) -le 0) {
         if (-not $silent) {
             Append-Log ('APP 已是最新版本 v' + $current + [Environment]::NewLine)
-            [System.Windows.MessageBox]::Show('当前已是最新版本 v' + $current, '检查 APP 更新') | Out-Null
+            Show-MessageDialog ('当前已是最新版本 v' + $current) '检查 APP 更新' 'OK' 'Success' | Out-Null
         }
         return
     }
@@ -1471,6 +1913,17 @@ function Apply-HotUpdateZip ([string]$zipPath, [string]$targetVersion, [string]$
                     Copy-Item -Path $item.Src -Destination $item.Dst -Force
                     $updated += $item.Rel
                 } catch {
+                    # Windows 允许对正在运行的 exe 重命名后再写入新版，重启即可生效
+                    if ($item.Rel -eq 'dsh-luncher.exe' -and (Test-Path $item.Dst -PathType Leaf)) {
+                        try {
+                            $oldExe = $item.Dst + '.old'
+                            if (Test-Path $oldExe) { Remove-Item $oldExe -Force -ErrorAction SilentlyContinue }
+                            Move-Item -Path $item.Dst -Destination $oldExe -Force
+                            Copy-Item -Path $item.Src -Destination $item.Dst -Force
+                            $updated += $item.Rel
+                            continue
+                        } catch { }
+                    }
                     if ($item.BestEffort) { continue }
                     throw
                 }
@@ -1484,7 +1937,7 @@ function Apply-HotUpdateZip ([string]$zipPath, [string]$targetVersion, [string]$
                     Copy-Item -Path $verDst -Destination $bakVer -Force
                     $backedUp += [pscustomobject]@{ Bak = $bakVer; Dst = $verDst }
                 }
-                Set-Content -Path $verDst -Value $cleanVer -Encoding utf8 -NoNewline
+                Write-Utf8NoBom $verDst $cleanVer
                 if ($updated -notcontains 'version.txt') { $updated += 'version.txt' }
             }
         } catch {
@@ -1514,7 +1967,7 @@ function Restart-Launcher ([string]$newVersion) {
         $msg = '热更新已完成（v' + $newVersion + '）。' + [Environment]::NewLine + [Environment]::NewLine +
             '当前还有 ' + $active.Count + ' 个 dsh 实例在运行，重启启动器时一并停止吗？' + [Environment]::NewLine +
             '（选「否」会保留实例在后台继续运行并立即重启启动器；选「取消」则稍后手动重启）'
-        $answer = [System.Windows.MessageBox]::Show($msg, '重启以完成热更新', 'YesNoCancel', 'Question')
+        $answer = Show-MessageDialog $msg '重启以完成热更新' 'YesNoCancel' 'Question' '停止并重启' '保留后台重启' '稍后重启'
         if ($answer -eq 'Cancel') {
             $script:PendingRestartVersion = $newVersion
             Update-AppVersionLabel
@@ -1528,17 +1981,17 @@ function Restart-Launcher ([string]$newVersion) {
 
     $exePath = Join-Path $script:Root 'dsh-luncher.exe'
     $ps1Path = Join-Path $script:Root 'dsh-luncher.ps1'
-    $escapedExe = $exePath -replace "'", "''"
-    $escapedPs1 = $ps1Path -replace "'", "''"
 
     # 等待当前进程退出后再拉起新进程，避免两个窗口重叠闪烁
-    $launchPart = if (Test-Path $exePath -PathType Leaf) {
-        "Start-Process -FilePath '$escapedExe'"
+    if (Test-Path $exePath -PathType Leaf) {
+        Start-Process -FilePath $exePath -ArgumentList @('--wait-pid', [string]$PID)
     } else {
-        "Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','$escapedPs1') -WindowStyle Hidden"
+        $escapedPs1 = $ps1Path -replace "'", "''"
+        $hostBin = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
+        $helper = 'try { Wait-Process -Id ' + $PID + ' -Timeout 5 -ErrorAction SilentlyContinue } catch { Start-Sleep -Milliseconds 500 }; ' +
+            "Start-Process -FilePath '$hostBin' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','$escapedPs1') -WindowStyle Hidden"
+        Start-Process -FilePath $hostBin -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-Command', $helper) -WindowStyle Hidden
     }
-    $helper = 'try { Wait-Process -Id ' + $PID + ' -Timeout 5 -ErrorAction SilentlyContinue } catch { Start-Sleep -Milliseconds 500 }; ' + $launchPart
-    Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-Command', $helper) -WindowStyle Hidden
 
     $script:SkipClosePrompt = $true
     Append-Log ('正在重启 dsh-luncher（v' + $newVersion + '）...' + [Environment]::NewLine)
@@ -1566,15 +2019,15 @@ function Start-AppUpdate {
     if (-not $release) { return }
     $current = Get-AppVersion
 
-    $answer = [System.Windows.MessageBox]::Show(
+    $answer = Show-MessageDialog (
         '发现新版本 ' + $release.tag_name + '（当前 v' + $current + '）。' + [Environment]::NewLine + [Environment]::NewLine +
-        '立即执行热更新？更新完成后仅需重启启动器，无需下载和重新运行安装包，现有实例与配置不受影响。',
-        '热更新', 'YesNo', 'Question')
+        '立即执行热更新？更新完成后仅需重启启动器，无需下载和重新运行安装包，现有实例与配置不受影响。'
+    ) '热更新' 'YesNo' 'Question' '立即更新' '取消'
     if ($answer -ne 'Yes') { return }
 
     $urls = @(Get-HotUpdateUrls $release)
     if ($urls.Count -eq 0) {
-        [System.Windows.MessageBox]::Show('该版本没有可用的热更新源。', '热更新') | Out-Null
+        Show-MessageDialog '该版本没有可用的热更新源。' '热更新' 'OK' 'Warning' | Out-Null
         return
     }
 
@@ -1612,7 +2065,7 @@ function Step-HotUpdate {
 
         $script:HotUpdate = $null
         Update-AppVersionLabel
-        [System.Windows.MessageBox]::Show('热更新下载失败：' + $errMsg, '热更新') | Out-Null
+        Show-MessageDialog ('热更新下载失败：' + $errMsg) '热更新' 'OK' 'Error' | Out-Null
         return
     }
 
@@ -1623,7 +2076,7 @@ function Step-HotUpdate {
         try { if ($client) { $client.Dispose() } } catch { }
         $script:HotUpdate = $null
         Update-AppVersionLabel
-        [System.Windows.MessageBox]::Show('读取更新包失败：' + $_.Exception.Message, '热更新') | Out-Null
+        Show-MessageDialog ('读取更新包失败：' + $_.Exception.Message) '热更新' 'OK' 'Error' | Out-Null
         return
     }
     try { if ($client) { $client.Dispose() } } catch { }
@@ -1640,7 +2093,7 @@ function Step-HotUpdate {
     } catch {
         Update-AppVersionLabel
         Write-Crash 'Step-HotUpdate' $_
-        [System.Windows.MessageBox]::Show('热更新失败：' + $_.Exception.Message, '热更新') | Out-Null
+        Show-MessageDialog ('热更新失败：' + $_.Exception.Message) '热更新' 'OK' 'Error' | Out-Null
     } finally {
         if (Test-Path $tempZip) { Remove-Item $tempZip -Force -ErrorAction SilentlyContinue }
     }
@@ -1648,10 +2101,10 @@ function Step-HotUpdate {
 
 function Prompt-RestartIfRunning ($inst, [string]$what) {
     if (-not $inst -or -not $script:Running[$inst.name]) { return }
-    $ans = [System.Windows.MessageBox]::Show(
+    $ans = Show-MessageDialog (
         '实例「' + $inst.name + '」当前正在运行，新的' + $what + '需要重启实例才能生效。' +
-        [Environment]::NewLine + [Environment]::NewLine + '现在立即重启该实例吗？',
-        '重启实例', 'YesNo', 'Question')
+        [Environment]::NewLine + [Environment]::NewLine + '现在立即重启该实例吗？'
+    ) '重启实例' 'YesNo' 'Question' '立即重启' '稍后'
     if ($ans -ne 'Yes') {
         Append-Log ('提示：实例 ' + $inst.name + ' 的新' + $what + '将在下次重启后生效。' + [Environment]::NewLine)
         return
@@ -1688,7 +2141,7 @@ function Set-InstanceHomeMode ($inst, [string]$mode) {
     [Environment]::NewLine + [Environment]::NewLine +
     '原来的目录和桌面端数据都不会被删除。'
 
-    $answer = [System.Windows.MessageBox]::Show($message, '配置来源', 'YesNo', 'Question')
+    $answer = Show-MessageDialog $message '切换配置来源' 'YesNo' 'Question' '确认切换' '取消'
     if ($answer -ne 'Yes') { return }
 
     $inst | Add-Member -NotePropertyName homeMode -NotePropertyValue $mode -Force
@@ -1716,87 +2169,82 @@ function Set-InstanceHomeMode ($inst, [string]$mode) {
     Prompt-RestartIfRunning $inst '配置来源'
 }
 
-function Show-InputDialog ([string]$title, [string]$label, [string]$default) {
-    $dlg = [System.Windows.Window]::new()
-    $dlg.Title = $title
-    $dlg.Width = 420
-    $dlg.SizeToContent = 'Height'
-    $dlg.WindowStartupLocation = 'CenterOwner'
-    $dlg.ResizeMode = 'NoResize'
-    $dlg.Resources.MergedDictionaries.Add((New-ThemeDictionary $script:Theme))
-    $dlg.SetResourceReference([System.Windows.Window]::BackgroundProperty, 'WindowBrush')
-    $dlg.SetResourceReference([System.Windows.Window]::ForegroundProperty, 'TextBrush')
-    $dlg.FontFamily = [System.Windows.Media.FontFamily]::new('Microsoft YaHei UI')
+function Show-InputDialog ([string]$title, [string]$label, [string]$default, [string]$subtitle = '') {
+    $shell = New-StyledDialog -Title $title -Subtitle $subtitle -Glyph '✎' -Tone 'Accent' -Width 420 -HeaderDivider $true
+    $dlg = $shell.Window
 
     $panel = [System.Windows.Controls.StackPanel]::new()
-    $panel.Margin = [System.Windows.Thickness]::new(18)
 
     $text = [System.Windows.Controls.TextBlock]::new()
     $text.Text = $label
     $text.TextWrapping = 'Wrap'
+    $text.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
     $text.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
     $panel.Children.Add($text) | Out-Null
 
     $box = [System.Windows.Controls.TextBox]::new()
     $box.Text = $default
+    $box.Height = 36
+    $box.FontSize = 14
     $panel.Children.Add($box) | Out-Null
 
-    $buttons = [System.Windows.Controls.StackPanel]::new()
-    $buttons.Orientation = 'Horizontal'
-    $buttons.HorizontalAlignment = 'Right'
-    $buttons.Margin = [System.Windows.Thickness]::new(0, 14, 0, 0)
+    $shell.Body.Child = $panel
 
-    $ok = [System.Windows.Controls.Button]::new()
-    $ok.Content = '确定'
-    $ok.Width = 90
-    $ok.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
-    $ok.IsDefault = $true
-    $ok.Style = $script:Window.FindResource('PrimaryButton')
     $cancel = [System.Windows.Controls.Button]::new()
     $cancel.Content = '取消'
-    $cancel.Width = 90
+    $cancel.MinWidth = 84
+    $cancel.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
     $cancel.IsCancel = $true
     $cancel.Style = $script:Window.FindResource('SecondaryButton')
 
-    $buttons.Children.Add($ok) | Out-Null
-    $buttons.Children.Add($cancel) | Out-Null
-    $panel.Children.Add($buttons) | Out-Null
+    $ok = [System.Windows.Controls.Button]::new()
+    $ok.Content = '确定'
+    $ok.MinWidth = 88
+    $ok.Margin = [System.Windows.Thickness]::new(0)
+    $ok.IsDefault = $true
+    $ok.Style = $script:Window.FindResource('PrimaryButton')
 
-    $dlg.Content = $panel
-    $script:InputResult = $null
-    $script:InputBox = $box
-    $script:InputWindow = $dlg
+    $shell.FooterButtons.Children.Add($cancel) | Out-Null
+    $shell.FooterButtons.Children.Add($ok) | Out-Null
 
+    $state = @{ Result = $null }
     $ok.Add_Click({
-        $script:InputResult = $script:InputBox.Text.Trim()
-        $script:InputWindow.Close()
-    })
+        $state.Result = $box.Text.Trim()
+        $dlg.Close()
+    }.GetNewClosure())
 
-    $dlg.ShowDialog() | Out-Null
-    return $script:InputResult
+    $dlg.Add_Loaded({
+        try {
+            $box.Focus() | Out-Null
+            $box.SelectAll()
+        } catch { }
+    }.GetNewClosure())
+
+    Show-ModalDialog $dlg
+    return $state.Result
 }
 
 function Edit-InstancePort ($inst) {
     $current = [string]$inst.port
-    $entered = Show-InputDialog ('修改端口 - ' + $inst.name) '给这个实例换一个监听端口（1-65535）：' $current
+    $entered = Show-InputDialog '修改端口' '给这个实例换一个监听端口（1-65535）：' $current ('实例：' + $inst.name)
     if (-not $entered) { return }
 
     $port = 0
     if (-not [int]::TryParse($entered, [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
-        [System.Windows.MessageBox]::Show('端口无效，请输入 1-65535 之间的数字。', '修改端口') | Out-Null
+        Show-MessageDialog '端口无效，请输入 1-65535 之间的数字。' '修改端口' 'OK' 'Warning' | Out-Null
         return
     }
 
     if ($port -ne [int]$inst.port) {
         $others = @(Get-Instances | Where-Object { $_.name -ne $inst.name -and [int]$_.port -eq $port })
         if ($others.Count -gt 0) {
-            [System.Windows.MessageBox]::Show('端口 ' + $port + ' 已被实例「' + $others[0].name + '」占用。', '修改端口') | Out-Null
+            Show-MessageDialog ('端口 ' + $port + ' 已被实例「' + $others[0].name + '」占用。') '修改端口' 'OK' 'Warning' | Out-Null
             return
         }
         if (-not (Test-PortFree $port)) {
-            $answer = [System.Windows.MessageBox]::Show(
-                '端口 ' + $port + ' 现在被别的进程占用着。' + [Environment]::NewLine + [Environment]::NewLine + '仍然保存这个端口吗？',
-                '修改端口', 'YesNo', 'Warning')
+            $answer = Show-MessageDialog (
+                '端口 ' + $port + ' 现在被别的进程占用着。' + [Environment]::NewLine + [Environment]::NewLine + '仍然保存这个端口吗？'
+            ) '修改端口' 'YesNo' 'Warning' '仍然保存' '取消'
             if ($answer -ne 'Yes') { return }
         }
     }
@@ -1897,7 +2345,7 @@ function Get-InstalledVersions {
 
 function Get-RegistryInfo {
     $base = (Get-RegistryUrl).TrimEnd('/')
-    $m = Invoke-RestMethod ($base + '/@deepseek-ai%2Fdsh') -TimeoutSec 25
+    $m = Invoke-RestMethod ($base + '/@deepseek-ai%2Fdsh') -TimeoutSec 25 -UseBasicParsing
     return [pscustomobject]@{
         Latest   = $m.'dist-tags'.latest
         Next     = $m.'dist-tags'.next
@@ -1948,16 +2396,16 @@ function Write-Crash ([string]$where, $err) {
 function Show-Error ([string]$where, $err) {
     Write-Crash $where $err
     $msg = if ($err -is [System.Management.Automation.ErrorRecord]) { $err.Exception.Message } else { $err.Message }
-    [System.Windows.MessageBox]::Show(
-        $msg + [Environment]::NewLine + [Environment]::NewLine + '详情已写入 logs\crash.log',
-        '出错了') | Out-Null
+    Show-MessageDialog (
+        $msg + [Environment]::NewLine + [Environment]::NewLine + '详情已写入 logs\crash.log'
+    ) '出错了' 'OK' 'Error' | Out-Null
 }
 
 # ------------------------------------------------------------------ 实例
 
 function Start-Instance ($inst) {
     if ($script:Running[$inst.name]) {
-        [System.Windows.MessageBox]::Show('该实例已在运行。', '提示') | Out-Null
+        Show-MessageDialog '该实例已在运行。' '提示' 'OK' 'Info' | Out-Null
         return
     }
     $sourceDir = $inst.source
@@ -1966,11 +2414,11 @@ function Start-Instance ($inst) {
     if ($sourceDir) {
         $entry = Join-Path $sourceDir 'apps\cli\src\bin.ts'
         if (-not (Test-Path $entry)) {
-            [System.Windows.MessageBox]::Show('源码目录缺少 apps\cli\src\bin.ts：' + [Environment]::NewLine + $sourceDir, '源码无效') | Out-Null
+            Show-MessageDialog ('源码目录缺少 apps\cli\src\bin.ts：' + [Environment]::NewLine + $sourceDir) '源码无效' 'OK' 'Error' | Out-Null
             return
         }
         if (-not (Test-Path (Join-Path $sourceDir 'node_modules'))) {
-            [System.Windows.MessageBox]::Show('源码目录还没有依赖，请先执行：' + [Environment]::NewLine + 'pnpm install' + [Environment]::NewLine + 'pnpm run build', '依赖缺失') | Out-Null
+            Show-MessageDialog ('源码目录还没有依赖，请先执行：' + [Environment]::NewLine + 'pnpm install' + [Environment]::NewLine + 'pnpm run build') '依赖缺失' 'OK' 'Warning' | Out-Null
             return
         }
     } else {
@@ -1982,7 +2430,7 @@ function Start-Instance ($inst) {
                 '期望路径：' + [Environment]::NewLine + $expected +
                 [Environment]::NewLine + [Environment]::NewLine +
                 '请在右侧重新安装该版本；如果列表里显示「不完整」，先删掉再装。'
-            [System.Windows.MessageBox]::Show($message, '缺少版本') | Out-Null
+            Show-MessageDialog $message '缺少版本' 'OK' 'Warning' | Out-Null
             return
         }
     }
@@ -2011,12 +2459,12 @@ function Start-Instance ($inst) {
         if ($other -and (Get-InstanceHome $other) -eq $homePath) { $conflicts += $runningName }
     }
     if ($conflicts.Count -gt 0) {
-        $answer = [System.Windows.MessageBox]::Show(
+        $answer = Show-MessageDialog (
             '实例「' + ($conflicts -join '、') + '」正在使用同一份配置目录：' + [Environment]::NewLine + $homePath +
             [Environment]::NewLine + [Environment]::NewLine +
             '两个 dsh 进程同时写同一份存储可能互相覆盖，出现「无法保存」之类的错误。' +
-            [Environment]::NewLine + [Environment]::NewLine + '仍然启动吗？',
-            '共享配置冲突', 'YesNo', 'Warning')
+            [Environment]::NewLine + [Environment]::NewLine + '仍然启动吗？'
+        ) '共享配置冲突' 'YesNo' 'Warning' '仍然启动' '取消'
         if ($answer -ne 'Yes') { return }
     }
 
@@ -2046,16 +2494,16 @@ function Start-Instance ($inst) {
 
         $isOurs = $owner -and $owner.CommandLine -and $owner.CommandLine.Contains($inst.dshVersion)
         if ($isOurs) {
-            try { taskkill /PID $owner.ProcessId /T /F 2>&1 | Out-Null } catch { }
+            try { Start-Process -FilePath 'taskkill.exe' -ArgumentList @('/PID', [string]$owner.ProcessId, '/T', '/F') -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue } catch { }
             Start-Sleep -Milliseconds 900
         }
 
         if (-not (Test-PortFree $port)) {
             $detail = if ($owner) { 'PID ' + $owner.ProcessId + '  ' + $owner.Name } else { '未知进程' }
-            [System.Windows.MessageBox]::Show(
+            Show-MessageDialog (
                 '端口 ' + $port + ' 已被占用（' + $detail + '）。' + [Environment]::NewLine + [Environment]::NewLine +
-                '请结束该进程，或用「新增实例」给这个版本换一个端口。',
-                '端口被占用') | Out-Null
+                '请结束该进程，或用「修改端口」给这个实例换一个端口。'
+            ) '端口被占用' 'OK' 'Warning' | Out-Null
             return
         }
     }
@@ -2070,7 +2518,7 @@ function Start-Instance ($inst) {
 
     $nodeDir = Split-Path $node -Parent
     $childPath = if ($env:PATH) { $nodeDir + ';' + $env:PATH } else { $nodeDir }
-    $proc = Start-Process -FilePath $node -ArgumentList $argList -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru -Environment @{ DSH_HOME = $homePath; DSH_LAUNCHER_INSTANCE = $inst.name; PATH = $childPath } -WorkingDirectory $workDir
+    $proc = Start-ChildProcessWithLog -FilePath $node -ArgumentList $argList -WorkingDirectory $workDir -Environment @{ DSH_HOME = $homePath; DSH_LAUNCHER_INSTANCE = $inst.name; PATH = $childPath } -OutLog $outLog -ErrLog $errLog
 
     $script:Running[$inst.name] = @{
         Process = $proc
@@ -2097,7 +2545,7 @@ function Start-Instance ($inst) {
 function Stop-Instance ([string]$name) {
     $r = $script:Running[$name]
     if (-not $r) { return }
-    try { & taskkill /PID $r.Process.Id /T /F 2>&1 | Out-Null } catch { }
+    try { Start-Process -FilePath 'taskkill.exe' -ArgumentList @('/PID', [string]$r.Process.Id, '/T', '/F') -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue } catch { }
     $script:Running.Remove($name)
     Append-Log ([Environment]::NewLine + '已停止 ' + $name + [Environment]::NewLine)
     Refresh-InstanceList
@@ -2231,7 +2679,7 @@ function Refresh-VersionList {
 
 function Install-Version ([string]$version) {
     if ($script:Install) {
-        [System.Windows.MessageBox]::Show('已有安装任务在进行。', '提示') | Out-Null
+        Show-MessageDialog '已有安装任务在进行，请等待完成。' '提示' 'OK' 'Info' | Out-Null
         return
     }
     $target = Join-Path $script:VersionsRoot $version
@@ -2245,7 +2693,7 @@ function Install-Version ([string]$version) {
     $registry = Get-RegistryUrl
     $npmDir = Split-Path $npm -Parent
     $installPath = if ($env:PATH) { $npmDir + ';' + $env:PATH } else { $npmDir }
-    $proc = Start-Process -FilePath $npm -ArgumentList @('i', '-g', $spec, '--prefix', $target, '--registry', $registry, '--no-audit', '--no-fund') -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru -Environment @{ PATH = $installPath }
+    $proc = Start-ChildProcessWithLog -FilePath $npm -ArgumentList @('i', '-g', $spec, '--prefix', $target, '--registry', $registry, '--no-audit', '--no-fund') -WorkingDirectory $target -Environment @{ PATH = $installPath } -OutLog $outLog -ErrLog $errLog
 
     $script:Install = @{ Process = $proc; Version = $version; Log = $outLog }
     $script:Tail = @(
@@ -2300,7 +2748,7 @@ function Resolve-PluginTargetSpec ([string]$pkgName, [string]$sourceSpec, [strin
         try {
             $base = (Get-RegistryUrl).TrimEnd('/')
             $encoded = [uri]::EscapeDataString($pkgName)
-            $meta = Invoke-RestMethod ($base + '/' + $encoded) -TimeoutSec 8
+            $meta = Invoke-RestMethod ($base + '/' + $encoded) -TimeoutSec 8 -UseBasicParsing
             if ($meta -and $meta.versions) {
                 if ($meta.versions.PSObject.Properties[$targetDshVersion]) {
                     return ($pkgName + '@' + $targetDshVersion)
@@ -2448,30 +2896,14 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
     }
 
     if ($targets.Count -eq 0 -or $sources.Count -lt 2) {
-        [System.Windows.MessageBox]::Show('至少需要 2 个实例（或桌面端已有插件且至少有 1 个目标实例）才能执行插件迁移。', '迁移插件') | Out-Null
+        Show-MessageDialog '至少需要 2 个实例（或桌面端已有插件且至少有 1 个目标实例）才能执行插件迁移。' '迁移插件' 'OK' 'Info' | Out-Null
         return $null
     }
 
-    $dlg = [System.Windows.Window]::new()
-    $dlg.Title = '迁移已安装插件'
-    $dlg.Width = 580
-    $dlg.SizeToContent = 'Height'
-    $dlg.ResizeMode = 'NoResize'
-    $dlg.WindowStartupLocation = 'CenterOwner'
-    $dlg.Resources.MergedDictionaries.Add((New-ThemeDictionary $script:Theme))
-    $dlg.SetResourceReference([System.Windows.Window]::BackgroundProperty, 'WindowBrush')
-    $dlg.SetResourceReference([System.Windows.Window]::ForegroundProperty, 'TextBrush')
-    $dlg.FontFamily = [System.Windows.Media.FontFamily]::new('Microsoft YaHei UI')
+    $shell = New-StyledDialog -Title '迁移已安装插件' -Subtitle '将源实例的插件与自定义插件配置批量安装到目标版本实例' -Glyph '⇄' -Tone 'Accent' -Width 590 -HeaderDivider $true
+    $dlg = $shell.Window
 
     $root = [System.Windows.Controls.StackPanel]::new()
-    $root.Margin = [System.Windows.Thickness]::new(18)
-
-    $heading = [System.Windows.Controls.TextBlock]::new()
-    $heading.Text = '将源实例已安装的插件迁移到新版本实例'
-    $heading.FontSize = 15
-    $heading.FontWeight = 'SemiBold'
-    $heading.Margin = [System.Windows.Thickness]::new(0, 0, 0, 12)
-    $root.Children.Add($heading) | Out-Null
 
     # 源 & 目标选择网格
     $form = [System.Windows.Controls.Grid]::new()
@@ -2480,7 +2912,7 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
         $rd.Height = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Auto)
         $form.RowDefinitions.Add($rd)
     }
-    $c0 = [System.Windows.Controls.ColumnDefinition]::new(); $c0.Width = [System.Windows.GridLength]::new(86)
+    $c0 = [System.Windows.Controls.ColumnDefinition]::new(); $c0.Width = [System.Windows.GridLength]::new(80)
     $c1 = [System.Windows.Controls.ColumnDefinition]::new()
     $form.ColumnDefinitions.Add($c0); $form.ColumnDefinitions.Add($c1)
 
@@ -2489,7 +2921,8 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
         $lb = [System.Windows.Controls.TextBlock]::new()
         $lb.Text = $formLabels[$i]
         $lb.VerticalAlignment = 'Center'
-        $lb.Margin = [System.Windows.Thickness]::new(0, 5, 8, 5)
+        $lb.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
+        $lb.Margin = [System.Windows.Thickness]::new(0, 5, 10, 5)
         [System.Windows.Controls.Grid]::SetRow($lb, $i); [System.Windows.Controls.Grid]::SetColumn($lb, 0)
         $form.Children.Add($lb) | Out-Null
     }
@@ -2497,6 +2930,7 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
     $cmbSrc = [System.Windows.Controls.ComboBox]::new()
     $cmbSrc.ItemsSource = $sources
     $cmbSrc.DisplayMemberPath = 'Label'
+    $cmbSrc.Height = 34
     $cmbSrc.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
     [System.Windows.Controls.Grid]::SetRow($cmbSrc, 0); [System.Windows.Controls.Grid]::SetColumn($cmbSrc, 1)
     $form.Children.Add($cmbSrc) | Out-Null
@@ -2504,6 +2938,7 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
     $cmbDst = [System.Windows.Controls.ComboBox]::new()
     $cmbDst.ItemsSource = $targets
     $cmbDst.DisplayMemberPath = 'Label'
+    $cmbDst.Height = 34
     $cmbDst.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
     [System.Windows.Controls.Grid]::SetRow($cmbDst, 1); [System.Windows.Controls.Grid]::SetColumn($cmbDst, 1)
     $form.Children.Add($cmbDst) | Out-Null
@@ -2514,6 +2949,7 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
         '严格按源实例原版本号安装'
     )
     $cmbStrategy.SelectedIndex = 0
+    $cmbStrategy.Height = 34
     $cmbStrategy.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
     [System.Windows.Controls.Grid]::SetRow($cmbStrategy, 2); [System.Windows.Controls.Grid]::SetColumn($cmbStrategy, 1)
     $form.Children.Add($cmbStrategy) | Out-Null
@@ -2522,13 +2958,13 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
 
     # 插件清单标题栏
     $listHeader = [System.Windows.Controls.Grid]::new()
-    $listHeader.Margin = [System.Windows.Thickness]::new(0, 12, 0, 6)
+    $listHeader.Margin = [System.Windows.Thickness]::new(0, 14, 0, 7)
     $lh0 = [System.Windows.Controls.ColumnDefinition]::new()
     $lh1 = [System.Windows.Controls.ColumnDefinition]::new(); $lh1.Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Auto)
     $listHeader.ColumnDefinitions.Add($lh0); $listHeader.ColumnDefinitions.Add($lh1)
 
     $lblList = [System.Windows.Controls.TextBlock]::new()
-    $lblList.Text = '选择要迁移的插件：'
+    $lblList.Text = '选择要迁移的插件'
     $lblList.FontWeight = 'SemiBold'
     $lblList.VerticalAlignment = 'Center'
     [System.Windows.Controls.Grid]::SetColumn($lblList, 0)
@@ -2544,13 +2980,13 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
     # 插件复选框列表
     $listBorder = [System.Windows.Controls.Border]::new()
     $listBorder.BorderThickness = [System.Windows.Thickness]::new(1)
-    $listBorder.CornerRadius = [System.Windows.CornerRadius]::new(8)
-    $listBorder.Padding = [System.Windows.Thickness]::new(10, 8, 10, 8)
+    $listBorder.CornerRadius = [System.Windows.CornerRadius]::new(10)
+    $listBorder.Padding = [System.Windows.Thickness]::new(12, 10, 12, 10)
     $listBorder.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'SubtlePanelBrush')
     $listBorder.SetResourceReference([System.Windows.Controls.Border]::BorderBrushProperty, 'BorderBrush')
 
     $scroll = [System.Windows.Controls.ScrollViewer]::new()
-    $scroll.MaxHeight = 190
+    $scroll.MaxHeight = 185
     $scroll.VerticalScrollBarVisibility = 'Auto'
     $pluginStack = [System.Windows.Controls.StackPanel]::new()
     $scroll.Content = $pluginStack
@@ -2560,43 +2996,40 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
     # 是否迁移自定义插件配置
     $chkSyncPatch = [System.Windows.Controls.CheckBox]::new()
     $chkSyncPatch.IsChecked = $true
-    $chkSyncPatch.Margin = [System.Windows.Thickness]::new(0, 12, 0, 4)
+    $chkSyncPatch.Margin = [System.Windows.Thickness]::new(0, 14, 0, 4)
     $chkPatchText = [System.Windows.Controls.TextBlock]::new()
     $chkPatchText.Text = '同时迁移自定义插件配置条目（cordis.patch.yml 中的非模型插件配置，不影响目标模型与工作区）'
     $chkPatchText.TextWrapping = 'Wrap'
+    $chkPatchText.MaxWidth = 510
     $chkSyncPatch.Content = $chkPatchText
     $root.Children.Add($chkSyncPatch) | Out-Null
 
     $hintText = [System.Windows.Controls.TextBlock]::new()
     $hintText.Text = '迁移会在后台调用目标版本的 dsh plugin add 命令，并使用当前设置的 npm 下载源，全程不阻塞界面。'
     $hintText.TextWrapping = 'Wrap'
-    $hintText.FontSize = 11
+    $hintText.FontSize = 11.5
     $hintText.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
-    $hintText.Margin = [System.Windows.Thickness]::new(0, 4, 0, 12)
+    $hintText.Margin = [System.Windows.Thickness]::new(0, 6, 0, 0)
     $root.Children.Add($hintText) | Out-Null
 
-    $btnRow = [System.Windows.Controls.StackPanel]::new()
-    $btnRow.Orientation = 'Horizontal'
-    $btnRow.HorizontalAlignment = 'Right'
+    $shell.Body.Child = $root
+
+    $btnCancel = [System.Windows.Controls.Button]::new()
+    $btnCancel.Content = '取消'
+    $btnCancel.MinWidth = 84
+    $btnCancel.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
+    $btnCancel.IsCancel = $true
+    $btnCancel.Style = $script:Window.FindResource('SecondaryButton')
 
     $btnOk = [System.Windows.Controls.Button]::new()
     $btnOk.Content = '开始迁移'
     $btnOk.Style = $script:Window.FindResource('PrimaryButton')
-    $btnOk.Width = 100
-    $btnOk.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
+    $btnOk.MinWidth = 104
+    $btnOk.Margin = [System.Windows.Thickness]::new(0)
     $btnOk.IsDefault = $true
 
-    $btnCancel = [System.Windows.Controls.Button]::new()
-    $btnCancel.Content = '取消'
-    $btnCancel.Width = 90
-    $btnCancel.IsCancel = $true
-    $btnCancel.Style = $script:Window.FindResource('SecondaryButton')
-
-    $btnRow.Children.Add($btnOk) | Out-Null
-    $btnRow.Children.Add($btnCancel) | Out-Null
-    $root.Children.Add($btnRow) | Out-Null
-
-    $dlg.Content = $root
+    $shell.FooterButtons.Children.Add($btnCancel) | Out-Null
+    $shell.FooterButtons.Children.Add($btnOk) | Out-Null
 
     $dlgState = @{
         Result     = $null
@@ -2612,7 +3045,7 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
             $empty = [System.Windows.Controls.TextBlock]::new()
             $empty.Text = '该源实例尚未安装外部插件。'
             $empty.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
-            $empty.Margin = [System.Windows.Thickness]::new(2, 4, 2, 4)
+            $empty.Margin = [System.Windows.Thickness]::new(2, 6, 2, 6)
             $pluginStack.Children.Add($empty) | Out-Null
             return
         }
@@ -2622,13 +3055,42 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
             $already = ($dstNames -contains $pl.Name)
             $cb = [System.Windows.Controls.CheckBox]::new()
             $cb.IsChecked = (-not $already)
-            $cb.Margin = [System.Windows.Thickness]::new(2, 4, 2, 4)
+            $cb.Margin = [System.Windows.Thickness]::new(2, 5, 2, 5)
             $cb.Tag = $pl
-            $tb = [System.Windows.Controls.TextBlock]::new()
-            $suffix = if ($already) { '   [目标已安装]' } else { '' }
-            $tb.Text = $pl.Name + '  (' + $pl.Spec + ')' + $suffix
-            $tb.TextWrapping = 'Wrap'
-            $cb.Content = $tb
+
+            $rowPanel = [System.Windows.Controls.StackPanel]::new()
+            $rowPanel.Orientation = 'Horizontal'
+            $rowPanel.VerticalAlignment = 'Center'
+
+            $nameTb = [System.Windows.Controls.TextBlock]::new()
+            $nameTb.Text = $pl.Name
+            $nameTb.FontWeight = 'SemiBold'
+            $nameTb.VerticalAlignment = 'Center'
+            $rowPanel.Children.Add($nameTb) | Out-Null
+
+            $specTb = [System.Windows.Controls.TextBlock]::new()
+            $specTb.Text = '  ' + $pl.Spec
+            $specTb.FontSize = 12
+            $specTb.VerticalAlignment = 'Center'
+            $specTb.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
+            $rowPanel.Children.Add($specTb) | Out-Null
+
+            if ($already) {
+                $pill = [System.Windows.Controls.Border]::new()
+                $pill.CornerRadius = [System.Windows.CornerRadius]::new(6)
+                $pill.Padding = [System.Windows.Thickness]::new(6, 1.5, 6, 1.5)
+                $pill.Margin = [System.Windows.Thickness]::new(8, 0, 0, 0)
+                $pill.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'SuccessSoftBrush')
+                $pillTb = [System.Windows.Controls.TextBlock]::new()
+                $pillTb.Text = '目标已安装'
+                $pillTb.FontSize = 11
+                $pillTb.FontWeight = 'SemiBold'
+                $pillTb.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'SuccessBrush')
+                $pill.Child = $pillTb
+                $rowPanel.Children.Add($pill) | Out-Null
+            }
+
+            $cb.Content = $rowPanel
             $pluginStack.Children.Add($cb) | Out-Null
             $boxes += $cb
         }
@@ -2672,7 +3134,7 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
         $dst = $cmbDst.SelectedItem
         if (-not $src -or -not $dst) { return }
         if ($src.HomePath.TrimEnd('\').Equals($dst.HomePath.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
-            [System.Windows.MessageBox]::Show('源实例和目标实例使用同一个 DSH_HOME，无需迁移。', '迁移插件') | Out-Null
+            Show-MessageDialog '源实例和目标实例使用同一个 DSH_HOME，无需迁移。' '迁移插件' 'OK' 'Info' | Out-Null
             return
         }
         $picked = @()
@@ -2680,7 +3142,7 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
             if ($cb.IsChecked) { $picked += $cb.Tag }
         }
         if ($picked.Count -eq 0) {
-            [System.Windows.MessageBox]::Show('请至少勾选一个要迁移的插件。', '迁移插件') | Out-Null
+            Show-MessageDialog '请至少勾选一个要迁移的插件。' '迁移插件' 'OK' 'Warning' | Out-Null
             return
         }
         $dlgState.Result = [pscustomobject]@{
@@ -2693,13 +3155,13 @@ function Show-MigratePluginsDialog ([string]$preselectSourceName = '') {
         $dlg.Close()
     }.GetNewClosure())
 
-    $dlg.ShowDialog() | Out-Null
+    Show-ModalDialog $dlg
     return $dlgState.Result
 }
 
 function Start-PluginMigration ($choice) {
     if ($script:PluginMigration) {
-        [System.Windows.MessageBox]::Show('已有插件迁移任务正在进行，请等待完成。', '提示') | Out-Null
+        Show-MessageDialog '已有插件迁移任务正在进行，请等待完成。' '提示' 'OK' 'Info' | Out-Null
         return
     }
 
@@ -2715,13 +3177,13 @@ function Start-PluginMigration ($choice) {
     if ($sourceDir) {
         $entry = Join-Path $sourceDir 'apps\cli\src\bin.ts'
         if (-not (Test-Path $entry)) {
-            [System.Windows.MessageBox]::Show('目标源码实例缺少 apps\cli\src\bin.ts。', '迁移插件') | Out-Null
+            Show-MessageDialog '目标源码实例缺少 apps\cli\src\bin.ts。' '迁移插件' 'OK' 'Error' | Out-Null
             return
         }
     } else {
         $bin = Get-InstanceBin $inst
         if (-not $bin) {
-            [System.Windows.MessageBox]::Show('目标实例的 dsh 版本（' + $inst.dshVersion + '）尚未安装完整。', '迁移插件') | Out-Null
+            Show-MessageDialog ('目标实例的 dsh 版本（' + $inst.dshVersion + '）尚未安装完整。') '迁移插件' 'OK' 'Warning' | Out-Null
             return
         }
     }
@@ -2763,11 +3225,11 @@ function Start-PluginMigration ($choice) {
 
     $nodeDir = Split-Path $node -Parent
     $childPath = if ($env:PATH) { $nodeDir + ';' + $env:PATH } else { $nodeDir }
-    $proc = Start-Process -FilePath $node -ArgumentList $argList -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru -Environment @{
+    $proc = Start-ChildProcessWithLog -FilePath $node -ArgumentList $argList -WorkingDirectory $workDir -Environment @{
         DSH_HOME            = $targetHome
         PATH                = $childPath
         npm_config_registry = $registry
-    } -WorkingDirectory $workDir
+    } -OutLog $outLog -ErrLog $errLog
 
     $script:PluginMigration = @{
         Process         = $proc
@@ -2930,41 +3392,34 @@ function Get-VersionUsage ([string]$version) {
 }
 
 function Show-RemoveVersionDialog ([string]$version, [string]$versionDir, $npmInstances, $sourceInstances) {
-    $dlg = [System.Windows.Window]::new()
-    $dlg.Title = '删除版本 ' + $version
-    $dlg.Width = 580
-    $dlg.SizeToContent = 'Height'
-    $dlg.WindowStartupLocation = 'CenterOwner'
-    $dlg.Resources.MergedDictionaries.Add((New-ThemeDictionary $script:Theme))
-    $dlg.SetResourceReference([System.Windows.Window]::BackgroundProperty, 'WindowBrush')
-    $dlg.SetResourceReference([System.Windows.Window]::ForegroundProperty, 'TextBrush')
-    $dlg.FontFamily = [System.Windows.Media.FontFamily]::new('Microsoft YaHei UI')
-    $dlg.ResizeMode = 'NoResize'
+    $shell = New-StyledDialog -Title ('删除版本 ' + $version) -Subtitle '移除本地安装的 dsh 版本文件及可选关联实例' -Glyph '!' -Tone 'Danger' -Width 560 -HeaderDivider $true
+    $dlg = $shell.Window
 
     $panel = [System.Windows.Controls.StackPanel]::new()
-    $panel.Margin = [System.Windows.Thickness]::new(18)
 
-    $title = [System.Windows.Controls.TextBlock]::new()
-    $title.Text = '删除版本 ' + $version
-    $title.FontSize = 16
-    $title.FontWeight = 'SemiBold'
-    $title.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
-    $panel.Children.Add($title) | Out-Null
+    $dirCard = [System.Windows.Controls.Border]::new()
+    $dirCard.CornerRadius = [System.Windows.CornerRadius]::new(9)
+    $dirCard.BorderThickness = [System.Windows.Thickness]::new(1)
+    $dirCard.Padding = [System.Windows.Thickness]::new(12, 9, 12, 9)
+    $dirCard.Margin = [System.Windows.Thickness]::new(0, 0, 0, 14)
+    $dirCard.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'SubtlePanelBrush')
+    $dirCard.SetResourceReference([System.Windows.Controls.Border]::BorderBrushProperty, 'BorderBrush')
 
     $dirText = [System.Windows.Controls.TextBlock]::new()
     $dirText.Text = '版本目录：versions\' + $version + '（计算大小中...）'
     $dirText.TextWrapping = 'Wrap'
     $dirText.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
-    $dirText.Margin = [System.Windows.Thickness]::new(0, 0, 0, 14)
-    $panel.Children.Add($dirText) | Out-Null
+    $dirCard.Child = $dirText
+    $panel.Children.Add($dirCard) | Out-Null
 
     # 用 TextBlock 承载文字：CheckBox 的字符串 Content 会把下划线当成访问键
     $chkInstances = [System.Windows.Controls.CheckBox]::new()
     $chkInstances.IsEnabled = ($npmInstances.Count -gt 0)
     $chkInstances.IsChecked = ($npmInstances.Count -gt 0)
-    $chkInstances.Margin = [System.Windows.Thickness]::new(0, 0, 0, 8)
+    $chkInstances.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
     $instText = [System.Windows.Controls.TextBlock]::new()
     $instText.TextWrapping = 'Wrap'
+    $instText.MaxWidth = 485
     $npmNames = ($npmInstances | ForEach-Object { $_.name }) -join '、'
     if ($npmInstances.Count -gt 0) {
         $instText.Text = '同时删除 ' + $npmInstances.Count + ' 个 npm 实例（' + $npmNames + '）及其配置目录（计算大小中...）'
@@ -2977,9 +3432,10 @@ function Show-RemoveVersionDialog ([string]$version, [string]$versionDir, $npmIn
     $chkSources = [System.Windows.Controls.CheckBox]::new()
     $chkSources.IsEnabled = ($sourceInstances.Count -gt 0)
     $chkSources.IsChecked = $false
-    $chkSources.Margin = [System.Windows.Thickness]::new(0, 0, 0, 8)
+    $chkSources.Margin = [System.Windows.Thickness]::new(0, 0, 0, 14)
     $srcText = [System.Windows.Controls.TextBlock]::new()
     $srcText.TextWrapping = 'Wrap'
+    $srcText.MaxWidth = 485
     $srcPathsText = ($sourceInstances | ForEach-Object { $_.source }) -join [Environment]::NewLine
     if ($sourceInstances.Count -gt 0) {
         $srcText.Text = '同时删除 ' + $sourceInstances.Count + ' 个源码实例的源码目录和配置目录（计算大小中...）：' + [Environment]::NewLine + $srcPathsText
@@ -2989,34 +3445,37 @@ function Show-RemoveVersionDialog ([string]$version, [string]$versionDir, $npmIn
     $chkSources.Content = $srcText
     $panel.Children.Add($chkSources) | Out-Null
 
+    $warnBanner = [System.Windows.Controls.Border]::new()
+    $warnBanner.CornerRadius = [System.Windows.CornerRadius]::new(9)
+    $warnBanner.Padding = [System.Windows.Thickness]::new(12, 9, 12, 9)
+    $warnBanner.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'DangerSoftBrush')
     $warn = [System.Windows.Controls.TextBlock]::new()
-    $warn.Text = '删除后无法恢复。会话记录、凭证和已下载的依赖都会一并消失。'
+    $warn.Text = '删除后无法恢复。选中目录中的会话记录、凭证和已下载的依赖都会一并移除（不会影响共享桌面端 ~/.dsh 数据）。'
     $warn.TextWrapping = 'Wrap'
-    $warn.FontSize = 11
+    $warn.FontSize = 12
     $warn.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'DangerBrush')
-    $warn.Margin = [System.Windows.Thickness]::new(0, 8, 0, 14)
-    $panel.Children.Add($warn) | Out-Null
+    $warnBanner.Child = $warn
+    $panel.Children.Add($warnBanner) | Out-Null
 
-    $buttons = [System.Windows.Controls.StackPanel]::new()
-    $buttons.Orientation = 'Horizontal'
-    $buttons.HorizontalAlignment = 'Right'
+    $shell.Body.Child = $panel
 
-    $btnOk = [System.Windows.Controls.Button]::new()
-    $btnOk.Content = '删除'
-    $btnOk.Style = $script:Window.FindResource('PrimaryButton')
-    $btnOk.Width = 90
-    $btnOk.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
     $btnCancel = [System.Windows.Controls.Button]::new()
     $btnCancel.Content = '取消'
-    $btnCancel.Width = 90
+    $btnCancel.MinWidth = 84
+    $btnCancel.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
     $btnCancel.IsCancel = $true
     $btnCancel.Style = $script:Window.FindResource('SecondaryButton')
-    $buttons.Children.Add($btnOk) | Out-Null
-    $buttons.Children.Add($btnCancel) | Out-Null
-    $panel.Children.Add($buttons) | Out-Null
 
-    $dlg.Content = $panel
-    $script:RemoveChoice = $null
+    $btnOk = [System.Windows.Controls.Button]::new()
+    $btnOk.Content = '确认删除'
+    $btnOk.Style = $script:Window.FindResource('DangerButton')
+    $btnOk.MinWidth = 96
+    $btnOk.Margin = [System.Windows.Thickness]::new(0)
+
+    $shell.FooterButtons.Children.Add($btnCancel) | Out-Null
+    $shell.FooterButtons.Children.Add($btnOk) | Out-Null
+
+    $removeState = @{ Choice = $null }
 
     # 后台异步计算各目录体积，不阻塞弹窗弹出与点击操作
     $cts = [System.Threading.CancellationTokenSource]::new()
@@ -3024,7 +3483,7 @@ function Show-RemoveVersionDialog ([string]$version, [string]$versionDir, $npmIn
 
     $homePaths = @()
     foreach ($inst in @($npmInstances)) {
-        if ((Get-HomeMode $inst) -in @('own', 'workspaces')) {
+        if ((Get-HomeMode $inst) -in @('own', 'workspaces', 'hybrid')) {
             $homePaths += (Get-InstanceHome $inst)
         }
     }
@@ -3033,7 +3492,7 @@ function Show-RemoveVersionDialog ([string]$version, [string]$versionDir, $npmIn
     $srcPaths = @()
     foreach ($inst in @($sourceInstances)) {
         if ($inst.source) { $srcPaths += $inst.source }
-        if ((Get-HomeMode $inst) -in @('own', 'workspaces')) {
+        if ((Get-HomeMode $inst) -in @('own', 'workspaces', 'hybrid')) {
             $srcPaths += (Get-InstanceHome $inst)
         }
     }
@@ -3050,17 +3509,17 @@ function Show-RemoveVersionDialog ([string]$version, [string]$versionDir, $npmIn
     $sizeTimer.Add_Tick({
         if (-not $sizeState.VerDone -and $verTask.IsCompleted) {
             $sizeState.VerDone = $true
-            $sz = if ($verTask.IsCompletedSuccessfully) { Format-Size $verTask.Result } else { '未知大小' }
+            $sz = if ($verTask.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { Format-Size $verTask.Result } else { '未知大小' }
             $dirText.Text = '版本目录：versions\' + $version + '（' + $sz + '）'
         }
         if (-not $sizeState.HomeDone -and $homeTask -and $homeTask.IsCompleted) {
             $sizeState.HomeDone = $true
-            $sz = if ($homeTask.IsCompletedSuccessfully) { Format-Size $homeTask.Result } else { '未知大小' }
+            $sz = if ($homeTask.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { Format-Size $homeTask.Result } else { '未知大小' }
             $instText.Text = '同时删除 ' + $npmInstances.Count + ' 个 npm 实例（' + $npmNames + '）及其配置目录（' + $sz + '）'
         }
         if (-not $sizeState.SrcDone -and $srcTask -and $srcTask.IsCompleted) {
             $sizeState.SrcDone = $true
-            $sz = if ($srcTask.IsCompletedSuccessfully) { Format-Size $srcTask.Result } else { '未知大小' }
+            $sz = if ($srcTask.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { Format-Size $srcTask.Result } else { '未知大小' }
             $srcText.Text = '同时删除 ' + $sourceInstances.Count + ' 个源码实例的源码目录和配置目录（' + $sz + '）：' + [Environment]::NewLine + $srcPathsText
         }
         if ($sizeState.VerDone -and $sizeState.HomeDone -and $sizeState.SrcDone) { $sizeTimer.Stop() }
@@ -3074,19 +3533,15 @@ function Show-RemoveVersionDialog ([string]$version, [string]$versionDir, $npmIn
     }.GetNewClosure())
 
     $btnOk.Add_Click({
-        $script:RemoveChoice = [pscustomobject]@{
-            DeleteInstances = [bool]$script:ChkInstances.IsChecked
-            DeleteSources   = [bool]$script:ChkSources.IsChecked
+        $removeState.Choice = [pscustomobject]@{
+            DeleteInstances = [bool]$chkInstances.IsChecked
+            DeleteSources   = [bool]$chkSources.IsChecked
         }
-        $script:RemoveWindow.Close()
-    })
+        $dlg.Close()
+    }.GetNewClosure())
 
-    $script:RemoveWindow = $dlg
-    $script:ChkInstances = $chkInstances
-    $script:ChkSources = $chkSources
-
-    $dlg.ShowDialog() | Out-Null
-    return $script:RemoveChoice
+    Show-ModalDialog $dlg
+    return $removeState.Choice
 }
 
 function Remove-Version ([string]$version, [bool]$deleteInstances, [bool]$deleteSources) {
@@ -3159,25 +3614,16 @@ function Invoke-RemoveVersion ([string]$version) {
 # ------------------------------------------------------------------ 对话框
 
 function Show-AddDialog ([string]$preselectVersion = '') {
-    $dlg = [System.Windows.Window]::new()
-    $dlg.Title = '新增实例'
-    $dlg.Width = 500
-    $dlg.SizeToContent = 'Height'
-    $dlg.ResizeMode = 'NoResize'
-    $dlg.WindowStartupLocation = 'CenterOwner'
-    $dlg.Resources.MergedDictionaries.Add((New-ThemeDictionary $script:Theme))
-    $dlg.SetResourceReference([System.Windows.Window]::BackgroundProperty, 'WindowBrush')
-    $dlg.SetResourceReference([System.Windows.Window]::ForegroundProperty, 'TextBrush')
-    $dlg.FontFamily = [System.Windows.Media.FontFamily]::new('Microsoft YaHei UI')
+    $shell = New-StyledDialog -Title '新增实例' -Subtitle '配置 dsh 版本、监听端口、Node 运行环境与配置模式' -Glyph '＋' -Tone 'Accent' -Width 530 -HeaderDivider $true
+    $dlg = $shell.Window
 
     $grid = [System.Windows.Controls.Grid]::new()
-    $grid.Margin = [System.Windows.Thickness]::new(18)
-    foreach ($i in 0..7) {
+    foreach ($i in 0..6) {
         $rd = [System.Windows.Controls.RowDefinition]::new()
         $rd.Height = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Auto)
         $grid.RowDefinitions.Add($rd)
     }
-    $c0 = [System.Windows.Controls.ColumnDefinition]::new(); $c0.Width = [System.Windows.GridLength]::new(90)
+    $c0 = [System.Windows.Controls.ColumnDefinition]::new(); $c0.Width = [System.Windows.GridLength]::new(86)
     $c1 = [System.Windows.Controls.ColumnDefinition]::new()
     $grid.ColumnDefinitions.Add($c0); $grid.ColumnDefinitions.Add($c1)
 
@@ -3191,12 +3637,13 @@ function Show-AddDialog ([string]$preselectVersion = '') {
         'instance-' + (Get-Instances).Count
     }
 
-    $labels = @('名称', 'dsh 版本', '端口', '工作目录', 'Node 版本')
-    for ($i = 0; $i -lt 5; $i++) {
+    $labels = @('名称', 'dsh 版本', '端口', '工作目录', 'Node 版本', '配置来源')
+    for ($i = 0; $i -lt 6; $i++) {
         $tb = [System.Windows.Controls.TextBlock]::new()
         $tb.Text = $labels[$i]
         $tb.VerticalAlignment = 'Center'
-        $tb.Margin = [System.Windows.Thickness]::new(0, 6, 8, 6)
+        $tb.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
+        $tb.Margin = [System.Windows.Thickness]::new(0, 6, 10, 6)
         [System.Windows.Controls.Grid]::SetRow($tb, $i)
         [System.Windows.Controls.Grid]::SetColumn($tb, 0)
         $grid.Children.Add($tb) | Out-Null
@@ -3204,13 +3651,15 @@ function Show-AddDialog ([string]$preselectVersion = '') {
 
     $txtName = [System.Windows.Controls.TextBox]::new()
     $txtName.Text = $defaultName
-    $txtName.Margin = [System.Windows.Thickness]::new(0, 6, 0, 6)
+    $txtName.Height = 35
+    $txtName.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
     [System.Windows.Controls.Grid]::SetRow($txtName, 0); [System.Windows.Controls.Grid]::SetColumn($txtName, 1)
     $grid.Children.Add($txtName) | Out-Null
 
     $cmbVer = [System.Windows.Controls.ComboBox]::new()
     $cmbVer.ItemsSource = $versions
-    $cmbVer.Margin = [System.Windows.Thickness]::new(0, 6, 0, 6)
+    $cmbVer.Height = 35
+    $cmbVer.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
     if ($preselectVersion -and ($versions -contains $preselectVersion)) {
         $cmbVer.SelectedItem = $preselectVersion
     } elseif ($versions.Count -gt 0) {
@@ -3221,13 +3670,15 @@ function Show-AddDialog ([string]$preselectVersion = '') {
 
     $txtPort = [System.Windows.Controls.TextBox]::new()
     $txtPort.Text = [string](Get-FreePort)
-    $txtPort.Margin = [System.Windows.Thickness]::new(0, 6, 0, 6)
+    $txtPort.Height = 35
+    $txtPort.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
     [System.Windows.Controls.Grid]::SetRow($txtPort, 2); [System.Windows.Controls.Grid]::SetColumn($txtPort, 1)
     $grid.Children.Add($txtPort) | Out-Null
 
     $txtCwd = [System.Windows.Controls.TextBox]::new()
     $txtCwd.Text = (Get-Location).Path
-    $txtCwd.Margin = [System.Windows.Thickness]::new(0, 6, 0, 6)
+    $txtCwd.Height = 35
+    $txtCwd.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
     [System.Windows.Controls.Grid]::SetRow($txtCwd, 3); [System.Windows.Controls.Grid]::SetColumn($txtCwd, 1)
     $grid.Children.Add($txtCwd) | Out-Null
 
@@ -3241,91 +3692,101 @@ function Show-AddDialog ([string]$preselectVersion = '') {
     $cmbDlgNode.ItemsSource = $nodeChoices
     $cmbDlgNode.DisplayMemberPath = 'Display'
     $cmbDlgNode.SelectedIndex = 0
-    $cmbDlgNode.Margin = [System.Windows.Thickness]::new(0, 6, 0, 6)
+    $cmbDlgNode.Height = 35
+    $cmbDlgNode.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
     [System.Windows.Controls.Grid]::SetRow($cmbDlgNode, 4); [System.Windows.Controls.Grid]::SetColumn($cmbDlgNode, 1)
     $grid.Children.Add($cmbDlgNode) | Out-Null
-
-    $modeLabel = [System.Windows.Controls.TextBlock]::new()
-    $modeLabel.Text = '配置来源'
-    $modeLabel.VerticalAlignment = 'Center'
-    $modeLabel.Margin = [System.Windows.Thickness]::new(0, 6, 8, 6)
-    [System.Windows.Controls.Grid]::SetRow($modeLabel, 5); [System.Windows.Controls.Grid]::SetColumn($modeLabel, 0)
-    $grid.Children.Add($modeLabel) | Out-Null
 
     $cmbMode = [System.Windows.Controls.ComboBox]::new()
     $cmbMode.ItemsSource = @('桌面模型与工作区（插件独立·推荐）', '独立配置', '共享工作区', '完整桌面端配置')
     $cmbMode.SelectedIndex = 0
-    $cmbMode.Margin = [System.Windows.Thickness]::new(0, 6, 0, 6)
+    $cmbMode.Height = 35
+    $cmbMode.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
     [System.Windows.Controls.Grid]::SetRow($cmbMode, 5); [System.Windows.Controls.Grid]::SetColumn($cmbMode, 1)
     $grid.Children.Add($cmbMode) | Out-Null
 
+    $modeDescriptions = @(
+        '首次启动自动导入桌面端模型与凭证，后续可在实例内自由增删改模型；实时互通桌面端工作区与会话，但插件完全独立不冲突。',
+        '工作区、模型配置、凭证与插件全部保存在实例自身目录，与桌面端和其他实例完全隔离。',
+        '启动器内多个实例共用工作区与会话，模型与插件各自独立，与桌面端 ~/.dsh 隔离。',
+        '直接使用本机桌面端 ~/.dsh 全部配置与插件（注意：不同版本间可能存在插件/pnpm 存储差异）。'
+    )
+
+    $hintBox = [System.Windows.Controls.Border]::new()
+    $hintBox.CornerRadius = [System.Windows.CornerRadius]::new(8)
+    $hintBox.BorderThickness = [System.Windows.Thickness]::new(1)
+    $hintBox.Padding = [System.Windows.Thickness]::new(10, 8, 10, 8)
+    $hintBox.Margin = [System.Windows.Thickness]::new(0, 6, 0, 0)
+    $hintBox.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'SubtlePanelBrush')
+    $hintBox.SetResourceReference([System.Windows.Controls.Border]::BorderBrushProperty, 'BorderBrush')
+
     $modeHint = [System.Windows.Controls.TextBlock]::new()
-    $modeHint.Text = '桌面模型与工作区：同步桌面端全部模型与凭证、直连桌面端工作区/会话，但插件完全独立；独立：全部自己一份；共享工作区：启动器内共用工作区；完整桌面端：整份直接用 ~/.dsh'
+    $modeHint.Text = $modeDescriptions[0]
     $modeHint.TextWrapping = 'Wrap'
-    $modeHint.FontSize = 11
+    $modeHint.FontSize = 11.5
+    $modeHint.LineHeight = 18
     $modeHint.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'MutedBrush')
-    $modeHint.Margin = [System.Windows.Thickness]::new(0, 0, 0, 4)
-    [System.Windows.Controls.Grid]::SetRow($modeHint, 6); [System.Windows.Controls.Grid]::SetColumn($modeHint, 1)
-    $grid.Children.Add($modeHint) | Out-Null
+    $hintBox.Child = $modeHint
+    [System.Windows.Controls.Grid]::SetRow($hintBox, 6); [System.Windows.Controls.Grid]::SetColumn($hintBox, 1)
+    $grid.Children.Add($hintBox) | Out-Null
 
-    $panel = [System.Windows.Controls.StackPanel]::new()
-    $panel.Orientation = 'Horizontal'
-    $panel.HorizontalAlignment = 'Right'
-    $panel.Margin = [System.Windows.Thickness]::new(0, 10, 0, 0)
-    [System.Windows.Controls.Grid]::SetRow($panel, 7)
-    [System.Windows.Controls.Grid]::SetColumn($panel, 1)
+    $cmbMode.Add_SelectionChanged({
+        $idx = [Math]::Max(0, [Math]::Min($modeDescriptions.Count - 1, $cmbMode.SelectedIndex))
+        $modeHint.Text = $modeDescriptions[$idx]
+    }.GetNewClosure())
 
-    $btnOk = [System.Windows.Controls.Button]::new()
-    $btnOk.Content = '确定'
-    $btnOk.Style = $script:Window.FindResource('PrimaryButton')
-    $btnOk.Width = 90
-    $btnOk.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
-    $btnOk.IsDefault = $true
+    $shell.Body.Child = $grid
+
     $btnCancel = [System.Windows.Controls.Button]::new()
     $btnCancel.Content = '取消'
-    $btnCancel.Width = 90
+    $btnCancel.MinWidth = 84
+    $btnCancel.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
     $btnCancel.IsCancel = $true
     $btnCancel.Style = $script:Window.FindResource('SecondaryButton')
 
-    $panel.Children.Add($btnOk) | Out-Null
-    $panel.Children.Add($btnCancel) | Out-Null
-    $grid.Children.Add($panel) | Out-Null
+    $btnOk = [System.Windows.Controls.Button]::new()
+    $btnOk.Content = '创建实例'
+    $btnOk.Style = $script:Window.FindResource('PrimaryButton')
+    $btnOk.MinWidth = 100
+    $btnOk.Margin = [System.Windows.Thickness]::new(0)
+    $btnOk.IsDefault = $true
 
-    $dlg.Content = $grid
-    $script:DlgResult = $null
+    $shell.FooterButtons.Children.Add($btnCancel) | Out-Null
+    $shell.FooterButtons.Children.Add($btnOk) | Out-Null
+
+    $addState = @{ Result = $null }
 
     $btnOk.Add_Click({
-        $name = $script:DlgName.Text.Trim()
-        if (-not $name) { [System.Windows.MessageBox]::Show('名称不能为空。', '提示') | Out-Null; return }
+        $name = $txtName.Text.Trim()
+        if (-not $name) { Show-MessageDialog '名称不能为空。' '提示' 'OK' 'Warning' | Out-Null; return }
         if (Get-Instances | Where-Object { $_.name -eq $name }) {
-            [System.Windows.MessageBox]::Show('名称已存在。', '提示') | Out-Null; return
+            Show-MessageDialog '实例名称已存在，请换一个名称。' '提示' 'OK' 'Warning' | Out-Null; return
         }
         $port = 0
-        if (-not [int]::TryParse($script:DlgPort.Text.Trim(), [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
-            [System.Windows.MessageBox]::Show('端口无效。', '提示') | Out-Null; return
+        if (-not [int]::TryParse($txtPort.Text.Trim(), [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+            Show-MessageDialog '端口无效，请输入 1-65535 之间的数字。' '提示' 'OK' 'Warning' | Out-Null; return
         }
-        $pickedNode = $script:DlgNode.SelectedItem
-        $script:DlgResult = [pscustomobject]@{
+        $pickedNode = $cmbDlgNode.SelectedItem
+        $addState.Result = [pscustomobject]@{
             Name      = $name
-            Version   = [string]$script:DlgVer.SelectedItem
+            Version   = [string]$cmbVer.SelectedItem
             Port      = $port
-            Cwd       = $script:DlgCwd.Text.Trim()
+            Cwd       = $txtCwd.Text.Trim()
             NodePath  = $(if ($pickedNode -and $pickedNode.Path) { [string]$pickedNode.Path } else { '' })
-            HomeMode  = @('hybrid', 'own', 'workspaces', 'desktop')[[Math]::Max(0, $script:DlgMode.SelectedIndex)]
+            HomeMode  = @('hybrid', 'own', 'workspaces', 'desktop')[[Math]::Max(0, $cmbMode.SelectedIndex)]
         }
-        $script:DlgWindow.Close()
-    })
+        $dlg.Close()
+    }.GetNewClosure())
 
-    $script:DlgWindow = $dlg
-    $script:DlgName = $txtName
-    $script:DlgVer = $cmbVer
-    $script:DlgPort = $txtPort
-    $script:DlgCwd = $txtCwd
-    $script:DlgNode = $cmbDlgNode
-    $script:DlgMode = $cmbMode
+    $dlg.Add_Loaded({
+        try {
+            $txtName.Focus() | Out-Null
+            $txtName.SelectAll()
+        } catch { }
+    }.GetNewClosure())
 
-    $dlg.ShowDialog() | Out-Null
-    return $script:DlgResult
+    Show-ModalDialog $dlg
+    return $addState.Result
 }
 
 # ------------------------------------------------------------------ 导入本机
@@ -3348,8 +3809,8 @@ function Import-Local {
             }
         }
     }
-    foreach ($line in @(where.exe dsh 2>$null)) {
-        $p = "$line".Trim()
+    foreach ($cmd in @(Get-Command dsh -All -CommandType Application -ErrorAction SilentlyContinue)) {
+        $p = [string]$cmd.Source
         if (-not $p) { continue }
         $base = if ([System.IO.Path]::GetExtension($p)) { Split-Path $p -Parent } else { $p }
         $pkg = Join-Path $base 'node_modules\@deepseek-ai\dsh\package.json'
@@ -3388,7 +3849,7 @@ function Import-Local {
     }
 
     if ($added -eq 0) {
-        if (-not $script:Headless) { [System.Windows.MessageBox]::Show('没有发现新的本机 dsh 安装。', '导入') | Out-Null }
+        if (-not $script:Headless) { Show-MessageDialog '没有发现新的本机 dsh 安装。' '导入本机' 'OK' 'Info' | Out-Null }
         return 0
     }
     if (-not $script:Headless) {
@@ -3603,8 +4064,8 @@ $timer.Start()
 
 $window.FindName('btnStart').Add_Click({
     $inst = Get-SelectedInstance
-    if (-not $inst) { [System.Windows.MessageBox]::Show('请先选中一个实例。', '提示') | Out-Null; return }
-    try { Start-Instance $inst } catch { [System.Windows.MessageBox]::Show($_.Exception.Message, '启动失败') | Out-Null }
+    if (-not $inst) { Show-MessageDialog '请先选中一个实例。' '提示' 'OK' 'Info' | Out-Null; return }
+    try { Start-Instance $inst } catch { Show-MessageDialog $_.Exception.Message '启动失败' 'OK' 'Error' | Out-Null }
 })
 
 $window.FindName('btnStop').Add_Click({
@@ -3618,7 +4079,7 @@ $window.FindName('btnOpen').Add_Click({
     if (-not $inst) { return }
     $r = $script:Running[$inst.name]
     if (-not $r -or -not $r.Ready) {
-        [System.Windows.MessageBox]::Show('该实例尚未运行。', '提示') | Out-Null; return
+        Show-MessageDialog '该实例尚未运行。' '提示' 'OK' 'Info' | Out-Null; return
     }
     $target = if ($r.Url) { $r.Url } else { 'http://127.0.0.1:' + $r.Port + '/' }
     Start-Process $target
@@ -3652,10 +4113,10 @@ $window.FindName('btnAdd').Add_Click({
 $window.FindName('btnRemove').Add_Click({
     $inst = Get-SelectedInstance
     if (-not $inst) { return }
-    $answer = [System.Windows.MessageBox]::Show(
+    $answer = Show-MessageDialog (
         '删除实例「' + $inst.name + '」？' + [Environment]::NewLine + [Environment]::NewLine +
-        '会连同它的配置目录一起删除：' + [Environment]::NewLine + (Get-InstanceHome $inst),
-        '确认', 'YesNo', 'Warning')
+        '会连同它的配置目录一起删除：' + [Environment]::NewLine + (Get-InstanceHome $inst)
+    ) '删除实例' 'YesNo' 'Danger' '确认删除' '取消'
     if ($answer -ne 'Yes') { return }
     if ($script:Running[$inst.name]) { Stop-Instance $inst.name }
     $instDir = if ($inst.dir) { $inst.dir } else { Get-InstanceDir $inst.name }
@@ -3696,14 +4157,14 @@ $window.FindName('menuSyncDesktopModels').Add_Click({
         $inst = Get-SelectedInstance
         if (-not $inst) { return }
         if ((Get-HomeMode $inst) -eq 'desktop') {
-            [System.Windows.MessageBox]::Show('该实例已直接使用完整桌面端配置（~/.dsh），无需手动同步。', '同步模型配置') | Out-Null
+            Show-MessageDialog '该实例已直接使用完整桌面端配置（~/.dsh），无需手动同步。' '同步模型配置' 'OK' 'Info' | Out-Null
             return
         }
-        $ans = [System.Windows.MessageBox]::Show(
+        $ans = Show-MessageDialog (
             '从桌面端（~/.dsh）重新同步模型配置与凭证到实例「' + $inst.name + '」？' +
             [Environment]::NewLine + [Environment]::NewLine +
-            '这会用桌面端最新的模型供应商配置覆盖该实例的模型设置，但会保留该实例已安装的插件和其他配置。',
-            '同步模型配置', 'YesNo', 'Question')
+            '这会用桌面端最新的模型供应商配置覆盖该实例的模型设置，但会保留该实例已安装的插件和其他配置。'
+        ) '同步模型配置' 'YesNo' 'Question' '立即同步' '取消'
         if ($ans -ne 'Yes') { return }
 
         $homePath = Get-InstanceHome $inst
@@ -3713,7 +4174,7 @@ $window.FindName('menuSyncDesktopModels').Add_Click({
             Append-Log ('已从桌面端同步模型配置与凭证到实例 ' + $inst.name + [Environment]::NewLine)
             Prompt-RestartIfRunning $inst '模型配置'
         } else {
-            [System.Windows.MessageBox]::Show('未找到桌面端配置目录 ~/.dsh。', '同步模型配置') | Out-Null
+            Show-MessageDialog '未找到桌面端配置目录 ~/.dsh。' '同步模型配置' 'OK' 'Warning' | Out-Null
         }
     } catch {
         Show-Error 'menuSyncDesktopModels' $_
@@ -3724,12 +4185,42 @@ $window.FindName('btnEditPort').Add_Click({
     try {
         $inst = Get-SelectedInstance
         if (-not $inst) {
-            [System.Windows.MessageBox]::Show('请先选中一个实例。', '提示') | Out-Null
+            Show-MessageDialog '请先选中一个实例。' '提示' 'OK' 'Info' | Out-Null
             return
         }
         Edit-InstancePort $inst
     } catch {
         Show-Error 'btnEditPort' $_
+    }
+})
+
+$window.FindName('menuStartStop').Add_Click({
+    try {
+        $inst = Get-SelectedInstance
+        if (-not $inst) { return }
+        if ($script:Running[$inst.name]) {
+            Stop-Instance $inst.name
+        } else {
+            Start-Instance $inst
+        }
+    } catch {
+        Show-Error 'menuStartStop' $_
+    }
+})
+
+$window.FindName('menuOpenWeb').Add_Click({
+    try {
+        $inst = Get-SelectedInstance
+        if (-not $inst) { return }
+        $r = $script:Running[$inst.name]
+        if (-not $r -or -not $r.Ready) {
+            Show-MessageDialog '该实例尚未运行。' '提示' 'OK' 'Info' | Out-Null
+            return
+        }
+        $target = if ($r.Url) { $r.Url } else { 'http://127.0.0.1:' + $r.Port + '/' }
+        Start-Process $target
+    } catch {
+        Show-Error 'menuOpenWeb' $_
     }
 })
 
@@ -3779,8 +4270,37 @@ $window.FindName('ctxInstances').Add_Opened({
         $inst = Get-SelectedInstance
         $menu = $script:MenuNodeVersion
         $menu.Items.Clear()
-        if (-not $inst) { $menu.IsEnabled = $false; return }
-        $menu.IsEnabled = $true
+
+        $miStartStop = $window.FindName('menuStartStop')
+        $miOpenWeb   = $window.FindName('menuOpenWeb')
+        $miEditPort  = $window.FindName('menuEditPort')
+        $miMigrate   = $window.FindName('menuMigratePlugins')
+        $miSync      = $window.FindName('menuSyncDesktopModels')
+        $miCfgMode   = $window.FindName('menuConfigMode')
+        $miOpenDir   = $window.FindName('menuOpenFolder')
+
+        $hasInst = ($null -ne $inst)
+        foreach ($m in @($miStartStop, $miEditPort, $menu, $miMigrate, $miSync, $miCfgMode, $miOpenDir)) {
+            if ($m) { $m.IsEnabled = $hasInst }
+        }
+        if (-not $hasInst) {
+            if ($miOpenWeb) { $miOpenWeb.IsEnabled = $false }
+            return
+        }
+
+        $r = $script:Running[$inst.name]
+        if ($miStartStop) {
+            if ($r) {
+                $miStartStop.Header = '停止实例'
+                $miStartStop.Tag = '■'
+            } else {
+                $miStartStop.Header = '启动实例'
+                $miStartStop.Tag = '▶'
+            }
+        }
+        if ($miOpenWeb) {
+            $miOpenWeb.IsEnabled = ($null -ne $r -and [bool]$r.Ready)
+        }
 
         $curMode = Get-HomeMode $inst
         foreach ($pair in @(
@@ -3832,6 +4352,7 @@ $window.FindName('ctxInstances').Add_Opened({
 
         $miBrowse = [System.Windows.Controls.MenuItem]::new()
         $miBrowse.Header = '浏览选择 node.exe…'
+        $miBrowse.Tag = '◫'
         $miBrowse.Add_Click({
             try {
                 $sel = Get-SelectedInstance
@@ -3846,6 +4367,7 @@ $window.FindName('ctxInstances').Add_Opened({
 
         $miScan = [System.Windows.Controls.MenuItem]::new()
         $miScan.Header = '重新扫描本机 Node'
+        $miScan.Tag = '⟳'
         $miScan.Add_Click({
             try { Refresh-NodeList -LogResult } catch { Show-Error 'menuNodeScan' $_ }
         })
@@ -3925,7 +4447,7 @@ $window.FindName('btnSetDefaultNode').Add_Click({
     try {
         $row = $script:LstNodes.SelectedItem
         if (-not $row) {
-            [System.Windows.MessageBox]::Show('请先在 Node 列表中选中一个版本。', '提示') | Out-Null
+            Show-MessageDialog '请先在 Node 列表中选中一个版本。' '提示' 'OK' 'Info' | Out-Null
             return
         }
         Set-DefaultNode $row.Path
@@ -3955,7 +4477,7 @@ $window.FindName('btnTestAllRegistry').Add_Click({
             $base = $item.Url.TrimEnd('/')
             try {
                 $w = [System.Diagnostics.Stopwatch]::StartNew()
-                $null = Invoke-RestMethod ($base + '/@deepseek-ai%2Fdsh') -TimeoutSec 6
+                $null = Invoke-RestMethod ($base + '/@deepseek-ai%2Fdsh') -TimeoutSec 6 -UseBasicParsing
                 $w.Stop()
                 $lines += ($item.Name + '：' + [int]$w.ElapsedMilliseconds + ' ms')
             } catch {
@@ -4059,7 +4581,7 @@ $window.FindName('btnTestRegistry').Add_Click({
         $base = $url.TrimEnd('/')
         $script:TxtRegistryHint.Text = '测速中：' + $base
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
-        $null = Invoke-RestMethod ($base + '/@deepseek-ai%2Fdsh') -TimeoutSec 10
+        $null = Invoke-RestMethod ($base + '/@deepseek-ai%2Fdsh') -TimeoutSec 10 -UseBasicParsing
         $watch.Stop()
         $script:TxtRegistryHint.Text = (Get-RegistryLabel $url) + '：' + [int]$watch.ElapsedMilliseconds + ' ms'
     } catch {
@@ -4102,7 +4624,7 @@ $window.FindName('btnAddSource').Add_Click({
 
     $entry = Join-Path $dir 'apps\cli\src\bin.ts'
     if (-not (Test-Path $entry)) {
-        [System.Windows.MessageBox]::Show('该目录不是 deepseek-harness 仓库（缺少 apps\cli\src\bin.ts）。', '无效目录') | Out-Null
+        Show-MessageDialog '该目录不是 deepseek-harness 仓库（缺少 apps\cli\src\bin.ts）。' '无效目录' 'OK' 'Warning' | Out-Null
         return
     }
 
@@ -4144,7 +4666,7 @@ $script:BtnInstall.Add_Click({
     try {
         $sel = $script:CmbAvailable.SelectedItem
         if (-not $sel) {
-            [System.Windows.MessageBox]::Show('请选择要安装的版本。', '提示') | Out-Null; return
+            Show-MessageDialog '请选择要安装的版本。' '提示' 'OK' 'Info' | Out-Null; return
         }
         $ver = ($sel -split '\s+')[0]
         Install-Version $ver
@@ -4157,7 +4679,7 @@ $window.FindName('btnRemoveVersion').Add_Click({
     try {
         $row = $script:LstVersions.SelectedItem
         if (-not $row) {
-            [System.Windows.MessageBox]::Show('请先在「已安装版本」里选中一个版本。', '提示') | Out-Null
+            Show-MessageDialog '请先在「已安装版本」里选中一个版本。' '提示' 'OK' 'Info' | Out-Null
             return
         }
         Invoke-RemoveVersion $row.Version
@@ -4171,7 +4693,7 @@ $window.Add_Closing({
     if ($script:SkipClosePrompt) { return }
     $active = @($script:Running.Keys)
     if ($active.Count -eq 0) { return }
-    $answer = [System.Windows.MessageBox]::Show('还有 ' + $active.Count + ' 个实例在运行，退出时一并停止？', '确认', 'YesNoCancel')
+    $answer = Show-MessageDialog ('还有 ' + $active.Count + ' 个实例在运行，退出时一并停止？') '退出确认' 'YesNoCancel' 'Question' '停止并退出' '保留后台退出' '取消'
     if ($answer -eq 'Cancel') { $e.Cancel = $true; return }
     if ($answer -eq 'Yes') { foreach ($n in $active) { Stop-Instance $n } }
 })

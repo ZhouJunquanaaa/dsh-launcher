@@ -21,7 +21,7 @@ $appVersion = $match.Groups[1].Value
 Set-Content -Path (Join-Path $root 'version.txt') -Value $appVersion -Encoding utf8 -NoNewline
 Write-Host "版本号：$appVersion" -ForegroundColor Cyan
 
-# 1. 编译无控制台入口（双击不闪 PowerShell 窗口）
+# 1. 编译进程内宿主入口 dsh-luncher.exe（不再衍生后台 PowerShell 进程，任务管理器直接显示 dsh-luncher 及 APP 图标）
 $csc = @(
     'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe',
     'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe'
@@ -31,10 +31,38 @@ if (-not $csc) {
     throw '找不到 csc.exe（.NET Framework 4 自带），无法编译 dsh-luncher.exe'
 }
 
+$smaDll = Get-ChildItem 'C:\Windows\Microsoft.NET\assembly\GAC_MSIL\System.Management.Automation' -Recurse -Filter 'System.Management.Automation.dll' -ErrorAction SilentlyContinue |
+    Select-Object -First 1 -ExpandProperty FullName
+if (-not $smaDll) {
+    throw '找不到 System.Management.Automation.dll，无法编译进程内宿主 dsh-luncher.exe'
+}
+
+$verParts = ($appVersion -replace '[^0-9.]', '').Split('.') | Where-Object { $_ -ne '' }
+while ($verParts.Count -lt 4) { $verParts += '0' }
+$asmVer = ($verParts[0..3]) -join '.'
+$verInfoCs = Join-Path $env:TEMP ('dsh-luncher-ver-' + [guid]::NewGuid().ToString('N') + '.cs')
+Set-Content -Path $verInfoCs -Encoding utf8 -Value @"
+using System.Reflection;
+[assembly: AssemblyVersion("$asmVer")]
+[assembly: AssemblyFileVersion("$asmVer")]
+"@
+
 $exe = Join-Path $root 'dsh-luncher.exe'
 Remove-Item $exe -Force -ErrorAction SilentlyContinue
-& $csc /nologo /codepage:65001 /target:winexe /optimize+ "/win32icon:$root\launcher.ico" "/out:$exe" (Join-Path $PSScriptRoot 'launcher.cs')
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "编译 dsh-luncher.exe 失败：$LASTEXITCODE" }
+try {
+    $manifestPath = Join-Path $PSScriptRoot 'app.manifest'
+    & $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ `
+        "/win32icon:$root\launcher.ico" `
+        "/win32manifest:$manifestPath" `
+        "/r:$smaDll" `
+        "/r:System.Net.Http.dll" `
+        "/out:$exe" `
+        (Join-Path $PSScriptRoot 'launcher.cs') `
+        $verInfoCs
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "编译 dsh-luncher.exe 失败：$LASTEXITCODE" }
+} finally {
+    Remove-Item $verInfoCs -Force -ErrorAction SilentlyContinue
+}
 Write-Host ("入口程序：{0} ({1:N0} 字节)" -f $exe, (Get-Item $exe).Length) -ForegroundColor Green
 
 # 2. 编译安装包

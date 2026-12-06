@@ -34,8 +34,14 @@
   <SolidColorBrush x:Key="SelectionBrush" Color="#1E3A5F"/>
   <SolidColorBrush x:Key="SelectionTextBrush" Color="#EFF6FF"/>
   <SolidColorBrush x:Key="DangerBrush" Color="#F87171"/>
+  <SolidColorBrush x:Key="DangerHoverBrush" Color="#EF4444"/>
+  <SolidColorBrush x:Key="DangerSoftBrush" Color="#2C191F"/>
   <SolidColorBrush x:Key="SuccessBrush" Color="#4ADE80"/>
+  <SolidColorBrush x:Key="SuccessSoftBrush" Color="#14291E"/>
   <SolidColorBrush x:Key="WarningBrush" Color="#FBBF24"/>
+  <SolidColorBrush x:Key="WarningSoftBrush" Color="#2C2314"/>
+  <SolidColorBrush x:Key="InputBrush" Color="#111620"/>
+  <SolidColorBrush x:Key="OverlayBrush" Color="#72000000"/>
   <SolidColorBrush x:Key="HeaderRowBrush" Color="#1F2634"/>
   <SolidColorBrush x:Key="ScrollThumbBrush" Color="#3B4659"/>
   <SolidColorBrush x:Key="ScrollThumbHoverBrush" Color="#526077"/>

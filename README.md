@@ -1,6 +1,6 @@
 # dsh-luncher
 
-Windows 图形界面启动器（PowerShell 7 + WPF），用于统一管理多个 **DeepSeek Harness (`dsh`)** 实例、版本、Node.js 运行环境、npm 镜像源与独立插件。
+Windows 图形界面启动器（C# 进程内宿主 + PowerShell / WPF），用于统一管理多个 **DeepSeek Harness (`dsh`)** 实例、版本、Node.js 运行环境、npm 镜像源与独立插件。
 
 ![界面截图](screenshot.png)
 
@@ -10,7 +10,7 @@ Windows 图形界面启动器（PowerShell 7 + WPF），用于统一管理多个
 
 ## 核心特性
 
-- **三段式现代界面**：顶部导航拆分为 **「实例管理」**、**「版本管理」**、**「环境设置」** 三个宽敞工作页，配合底部可拖拽高度、可一键收起的常驻运行日志，支持浅色 / 深色主题一键切换。
+- **三段式现代界面与原生进程体验**：顶部导航拆分为 **「实例管理」**、**「版本管理」**、**「环境设置」** 三个宽敞工作页，搭配现代无边框圆角卡片弹窗、自定义圆角右键菜单、细腻动效与浅色 / 深色主题一键切换；通过原生进程内宿主直接以单个 **`dsh-luncher.exe`** 进程运行并显示 APP 图标，无后台 PowerShell 进程。
 - **多版本 `dsh` 并存**：通过 `npm --prefix` 将不同发布版（`latest` / `next` / `alpha`）隔离安装到 `versions\` 目录，不影响全局 npm；也支持直接挂载本地 `deepseek-harness` 源码目录运行。
 - **自动搜索与自由切换 Node.js 版本**：自动发现本机 `fnm` / `nvm` / `Volta` / `nvs` / `mise` / `Scoop` / 系统安装 / `PATH` 中的 `node.exe`（自动解析 junction 去重、按版本倒序排列），支持全局切换与**按实例单独指定 Node 版本**，即使全局 `PATH` 未配置 `node`/`npm` 也能正常启动与安装。
 - **灵活的四种配置模式**：默认推荐 **「桌面模型与工作区（插件独立）」** 模式——实时互通桌面端 `~/.dsh` 的工作区与会话、自动同步桌面端全部模型配置与凭证，同时将插件与 `node_modules` 100% 隔离在各实例目录下。
@@ -36,7 +36,7 @@ Windows 图形界面启动器（PowerShell 7 + WPF），用于统一管理多个
 支持静默安装：
 
 ```powershell
-.\dsh-luncher-setup-3.2.0.exe /VERYSILENT /DIR="D:\Apps\dsh-luncher" /DATADIR="D:\Apps\dsh-luncher\data"
+.\dsh-luncher-setup-3.4.0.exe /VERYSILENT /DIR="D:\Apps\dsh-luncher" /DATADIR="D:\Apps\dsh-luncher\data"
 ```
 
 - 按当前用户安装，无需管理员权限。
@@ -46,7 +46,7 @@ Windows 图形界面启动器（PowerShell 7 + WPF），用于统一管理多个
 
 克隆仓库或解压便携包后，直接双击 `dsh-luncher.exe`（或 `dsh-luncher.cmd`），数据会保存在程序所在目录旁。
 
-> **为什么双击 `dsh-luncher.exe` 不闪黑框**：`dsh-luncher.exe` 是一个极简 C# WinExe 入口（源码在 [installer/launcher.cs](installer/launcher.cs)），以 `CreateNoWindow` 拉起 `pwsh -NoProfile -ExecutionPolicy Bypass -File dsh-luncher.ps1`。
+> **无黑框、无后台 PowerShell 进程**：`dsh-luncher.exe` 是一个原生 64 位进程内宿主（源码在 [installer/launcher.cs](installer/launcher.cs)），内嵌 APP 图标与 `PerMonitorV2` 高分屏清单，直接在 `dsh-luncher.exe` 进程内承载 WPF 界面与脚本逻辑，任务管理器只显示 `dsh-luncher` 及其图标，不会产生额外的 `pwsh.exe` / `powershell.exe` 后台进程。
 
 ---
 
@@ -54,16 +54,9 @@ Windows 图形界面启动器（PowerShell 7 + WPF），用于统一管理多个
 
 | 依赖 | 用途 | 检查命令 |
 |---|---|---|
-| Windows 10 / 11 (x64) | 运行环境 | — |
-| PowerShell 7 (`pwsh`) | 运行 GUI（WPF / .NET Desktop Runtime） | `pwsh -v` |
+| Windows 10 / 11 (x64) | 运行环境（自带 .NET Framework 4.8 与 WPF，**无需额外安装 PowerShell 7**） | — |
 | Node.js | 运行 `dsh`（支持 fnm / nvm 等，无需在全局 PATH 中） | `node -v` |
 | pnpm 11+ | 仅挂载 `deepseek-harness` 源码模式构建时需要 | `pnpm -v` |
-
-未安装 PowerShell 7 时可通过 winget 一键安装：
-
-```powershell
-winget install Microsoft.PowerShell
-```
 
 ---
 
@@ -80,7 +73,7 @@ winget install Microsoft.PowerShell
 | **改端口** / **删除** / **导入本机** | 修改实例监听端口、后台无卡顿删除实例、扫描本机已安装的全局 `dsh` 生成实例 |
 | **快捷环境条** | 首页顶部可直接下拉切换全局默认 Node、重新扫描本机 Node，并查看当前下载源与最新 dsh 版本 |
 
-实例列表**右键菜单**支持：**修改端口…**、**Node 版本**（为单个实例单独指定 Node 或跟随全局默认）、**迁移插件到其他实例…**、**配置来源**、**打开实例目录**。修改正在运行中的实例配置时，会提示是否立即重启实例使其生效。
+实例列表**右键菜单**支持：**启动 / 停止实例**、**打开网页**、**修改端口…**、**Node 版本**（为单个实例单独指定 Node 或跟随全局默认）、**迁移插件到其他实例…**、**从桌面端同步模型配置…**、**配置来源**、**打开实例目录**。修改正在运行中的实例配置时，会提示是否立即重启实例使其生效。
 
 ### 2. 配置来源模式
 
